@@ -34,6 +34,7 @@ const (
 type Sandbox struct {
 	ID       string `json:"id"`
 	UserID   string `json:"user_id"`
+	OrgID    string `json:"org_id,omitempty"`
 	Template string `json:"template"`
 	Size     string `json:"size"`
 	// Kind is always "vm": this manager is VM-only (Lite was dropped in the Go
@@ -158,7 +159,20 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then
 end
 return 0`)
 
-func eventsChannel(userID string) string { return "sandbox:events:" + userID }
+// SlotKey identifies one VM slot for a user: "" (private) keeps the legacy
+// userId-only key; an orgId scopes the slot to that team.
+// SlotKey scopes a slot to (userID, orgID). Private uses bare userID (legacy key);
+// team slots use "<userID>:<orgID>". Safe against collisions because userhome.ValidID forbids ':'.
+func SlotKey(userID, orgID string) string {
+	if orgID == "" {
+		return userID
+	}
+	return userID + ":" + orgID
+}
+
+func userSlotKey(userID, orgID string) string { return "sandbox:user-slot:" + SlotKey(userID, orgID) }
+func userSlotsSetKey(userID string) string    { return "sandbox:user-slots:" + userID }
+func eventsChannel(userID string) string      { return "sandbox:events:" + userID }
 
 // Put inserts/replaces a sandbox record, keeps set memberships consistent, and
 // publishes the record to sandbox:events:<userId> in one pipeline so a
@@ -194,7 +208,7 @@ func (s *Store) PutRunning(ctx context.Context, sb *Sandbox) error {
 		return err
 	}
 	n, err := putRunning.Run(ctx, s.rdb, []string{
-		"sandbox:user-slot:" + sb.UserID, "sandbox:" + sb.ID, eventsChannel(sb.UserID),
+		userSlotKey(sb.UserID, sb.OrgID), "sandbox:" + sb.ID, eventsChannel(sb.UserID),
 	}, sb.ID, js).Int()
 	if err != nil {
 		return err
@@ -241,10 +255,14 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 	if err != nil || sb == nil {
 		return err
 	}
-	ev, _ := json.Marshal(map[string]any{"id": id, "user_id": sb.UserID, "deleted": true})
+	evMap := map[string]any{"id": id, "user_id": sb.UserID, "deleted": true}
+	if sb.OrgID != "" {
+		evMap["org_id"] = sb.OrgID
+	}
+	ev, _ := json.Marshal(evMap)
 	return deleteSandbox.Run(ctx, s.rdb, []string{
 		"sandbox:" + id, sshPortKey(id), "sandbox:active", "sandbox:user:" + sb.UserID,
-		allKey, "sandbox:user-slot:" + sb.UserID, eventsChannel(sb.UserID),
+		allKey, userSlotKey(sb.UserID, sb.OrgID), eventsChannel(sb.UserID),
 	}, id, ev).Err()
 }
 
@@ -278,7 +296,13 @@ func (s *Store) SSHPort(ctx context.Context, id string) (int, error) {
 // PurgeUserIndexes removes residual membership/quota keys after all user's
 // sandboxes have been deleted. It is idempotent and heals partial prior cleanup.
 func (s *Store) PurgeUserIndexes(ctx context.Context, userID string) error {
-	return s.rdb.Del(ctx, "sandbox:user:"+userID, "sandbox:user-slot:"+userID).Err()
+	keys := []string{"sandbox:user:" + userID, userSlotKey(userID, ""), userSlotsSetKey(userID)}
+	extra, err := s.rdb.SMembers(ctx, userSlotsSetKey(userID)).Result()
+	if err != nil {
+		return err
+	}
+	keys = append(keys, extra...)
+	return s.rdb.Del(ctx, keys...).Err()
 }
 
 // ListByUserScan finds user sandboxes from authoritative records as a fallback
@@ -329,10 +353,12 @@ func (s *Store) ReserveUserSlot(ctx context.Context, sb *Sandbox) (bool, error) 
 	if err != nil {
 		return false, err
 	}
+	slotKey := userSlotKey(sb.UserID, sb.OrgID)
 	n, err := reserveUserSlot.Run(ctx, s.rdb, []string{
-		"sandbox:user-slot:" + sb.UserID, "sandbox:" + sb.ID,
+		slotKey, "sandbox:" + sb.ID,
 		"sandbox:user:" + sb.UserID, allKey, "sandbox:active", eventsChannel(sb.UserID),
-	}, sb.ID, js).Int()
+		userSlotsSetKey(sb.UserID),
+	}, sb.ID, js, slotKey).Int()
 	return n == 1, err
 }
 
@@ -342,12 +368,13 @@ redis.call('SET', KEYS[2], ARGV[2])
 redis.call('SADD', KEYS[3], ARGV[1])
 redis.call('SADD', KEYS[4], ARGV[1])
 redis.call('SADD', KEYS[5], ARGV[1])
+redis.call('SADD', KEYS[7], ARGV[3])
 redis.call('PUBLISH', KEYS[6], ARGV[2])
 return 1`)
 
-// UserSlot returns the current owner, including orphaned legacy reservations.
-func (s *Store) UserSlot(ctx context.Context, userID string) (string, error) {
-	id, err := s.rdb.Get(ctx, "sandbox:user-slot:"+userID).Result()
+// UserSlot returns the current owner for (userID, orgID) — empty orgID = private.
+func (s *Store) UserSlot(ctx context.Context, userID, orgID string) (string, error) {
+	id, err := s.rdb.Get(ctx, userSlotKey(userID, orgID)).Result()
 	if err == redis.Nil {
 		return "", nil
 	}
@@ -356,9 +383,26 @@ func (s *Store) UserSlot(ctx context.Context, userID string) (string, error) {
 
 // ReleaseUserSlot frees the slot only if sandboxID still owns it (so a late
 // cleanup can't clobber a slot a newer sandbox already took). Idempotent.
-func (s *Store) ReleaseUserSlot(ctx context.Context, userID, sandboxID string) error {
-	return relIfOwner.Run(ctx, s.rdb, []string{"sandbox:user-slot:" + userID}, sandboxID).Err()
+func (s *Store) ReleaseUserSlot(ctx context.Context, userID, sandboxID, orgID string) error {
+	return relIfOwner.Run(ctx, s.rdb, []string{userSlotKey(userID, orgID)}, sandboxID).Err()
 }
+
+// PurgeOrgSlot drops the slot key from the user's purge-tracking set only when
+// no active sandbox holds it. Never unconditionally deletes the slot key itself
+// (store.Delete already released the deleted sandbox's ownership), so a
+// concurrent Create cannot lose its reservation.
+func (s *Store) PurgeOrgSlot(ctx context.Context, userID, orgID string) error {
+	if orgID == "" {
+		return nil
+	}
+	k := userSlotKey(userID, orgID)
+	return purgeOrgSlotIfFree.Run(ctx, s.rdb, []string{k, userSlotsSetKey(userID)}, k).Err()
+}
+
+var purgeOrgSlotIfFree = redis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+redis.call('SREM', KEYS[2], ARGV[1])
+return 1`)
 
 func (s *Store) IncCreated(ctx context.Context) error {
 	return s.rdb.Incr(ctx, "stats:sandbox:created").Err()

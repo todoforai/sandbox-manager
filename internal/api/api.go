@@ -41,6 +41,7 @@ func NewServer(st *store.Store, svc *service.Service) http.Handler {
 	mux.HandleFunc("GET /admin/api/sandbox/{id}", s.admin(s.get))
 	mux.HandleFunc("DELETE /admin/api/sandbox/{id}", s.admin(s.delete))
 	mux.HandleFunc("DELETE /admin/api/users/{userId}/data", s.admin(s.deleteUserData))
+	mux.HandleFunc("DELETE /admin/api/users/{userId}/orgs/{orgId}/data", s.admin(s.deleteOrgData))
 	mux.HandleFunc("GET /admin/api/stats", s.admin(s.stats))
 	return mux
 }
@@ -87,6 +88,7 @@ func (s *Server) templates(w http.ResponseWriter, r *http.Request, _ store.Ident
 func (s *Server) create(w http.ResponseWriter, r *http.Request, id store.Identity) {
 	var req struct {
 		UserID   string `json:"user_id"`
+		OrgID    string `json:"org_id"`
 		Template string `json:"template"`
 		Size     string `json:"size"`
 		vm.Resources
@@ -103,9 +105,9 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, id store.Identit
 	}
 	// Size and resources are paid for through the backend; only it picks them.
 	if !id.IsAdmin() {
-		req.Size, req.Resources = "", vm.Resources{}
+		req.Size, req.OrgID, req.Resources = "", "", vm.Resources{}
 	}
-	sb, err := s.svc.Create(r.Context(), id, req.Template, req.Size, req.Resources)
+	sb, err := s.svc.Create(r.Context(), id, req.Template, req.Size, req.OrgID, req.Resources)
 	if err != nil {
 		writeServiceErr(w, err)
 		return
@@ -146,6 +148,14 @@ func (s *Server) delete(w http.ResponseWriter, r *http.Request, id store.Identit
 
 func (s *Server) deleteUserData(w http.ResponseWriter, r *http.Request, id store.Identity) {
 	if err := s.svc.DeleteUserData(r.Context(), id, r.PathValue("userId")); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) deleteOrgData(w http.ResponseWriter, r *http.Request, id store.Identity) {
+	if err := s.svc.DeleteOrgData(r.Context(), id, r.PathValue("userId"), r.PathValue("orgId")); err != nil {
 		writeServiceErr(w, err)
 		return
 	}
@@ -225,6 +235,8 @@ func httpErr(w http.ResponseWriter, code int, msg string) {
 
 func writeServiceErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, service.ErrBadRequest):
+		httpErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, service.ErrNotFound):
 		httpErr(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, service.ErrForbidden):

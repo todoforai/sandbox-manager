@@ -30,12 +30,16 @@ func New(baseURL, apiKey string) *Client {
 
 // MintEnrollToken mints a fresh enrollment token for userID, recorded against
 // sandboxID so a successful redeem can attach-device for cleanup.
-func (c *Client) MintEnrollToken(ctx context.Context, userID, sandboxID string, ttlSec uint32) (string, error) {
-	body, _ := json.Marshal(map[string]any{
+func (c *Client) MintEnrollToken(ctx context.Context, userID, sandboxID, orgID string, ttlSec uint32) (string, error) {
+	payload := map[string]any{
 		"userId":    userID,
 		"ttlSec":    ttlSec,
 		"sandboxId": sandboxID,
-	})
+	}
+	if orgID != "" {
+		payload["organizationId"] = orgID
+	}
+	body, _ := json.Marshal(payload)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost,
 		c.baseURL+"/admin/v1/enroll/mint", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")

@@ -116,7 +116,7 @@ func TestDeleteReleasesOnlyOwnedSlot(t *testing.T) {
 			if err := st.Delete(ctx, sb.ID); err != nil {
 				t.Fatal(err)
 			}
-			slot, err := st.UserSlot(ctx, sb.UserID)
+			slot, err := st.UserSlot(ctx, sb.UserID, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -179,5 +179,82 @@ func TestPutRunningCannotUndoConcurrentDelete(t *testing.T) {
 				t.Fatalf("running record %+v", record)
 			}
 		})
+	}
+}
+
+func TestOrgSlotsAreIndependent(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+
+	priv := &Sandbox{ID: "sb-priv", UserID: "u1", State: StateCreating}
+	orgA := &Sandbox{ID: "sb-orgA", UserID: "u1", OrgID: "orgA", State: StateCreating}
+	orgB := &Sandbox{ID: "sb-orgB", UserID: "u1", OrgID: "orgB", State: StateCreating}
+
+	for _, sb := range []*Sandbox{priv, orgA, orgB} {
+		if ok, err := st.ReserveUserSlot(ctx, sb); err != nil || !ok {
+			t.Fatalf("reserve %s: ok=%v err=%v", sb.ID, ok, err)
+		}
+	}
+	// Duplicate on same org fails
+	if ok, err := st.ReserveUserSlot(ctx, &Sandbox{ID: "sb-orgA-2", UserID: "u1", OrgID: "orgA", State: StateCreating}); err != nil || ok {
+		t.Fatalf("duplicate orgA slot succeeded: ok=%v err=%v", ok, err)
+	}
+	// PutRunning checks the right slot
+	orgA.State = StateRunning
+	if err := st.PutRunning(ctx, orgA); err != nil {
+		t.Fatalf("PutRunning orgA: %v", err)
+	}
+	// Deleting orgA frees only orgA slot; priv and orgB remain held
+	if err := st.Delete(ctx, orgA.ID); err != nil {
+		t.Fatalf("Delete orgA: %v", err)
+	}
+	if s, _ := st.UserSlot(ctx, "u1", "orgA"); s != "" {
+		t.Fatalf("orgA slot still held by %q", s)
+	}
+	if s, _ := st.UserSlot(ctx, "u1", ""); s != priv.ID {
+		t.Fatalf("private slot = %q, want %q", s, priv.ID)
+	}
+	if s, _ := st.UserSlot(ctx, "u1", "orgB"); s != orgB.ID {
+		t.Fatalf("orgB slot = %q, want %q", s, orgB.ID)
+	}
+	// PurgeUserIndexes cleans private + every org slot
+	if err := st.PurgeUserIndexes(ctx, "u1"); err != nil {
+		t.Fatalf("PurgeUserIndexes: %v", err)
+	}
+	if s, _ := st.UserSlot(ctx, "u1", ""); s != "" {
+		t.Fatalf("private slot survived purge: %q", s)
+	}
+	if s, _ := st.UserSlot(ctx, "u1", "orgB"); s != "" {
+		t.Fatalf("orgB slot survived purge: %q", s)
+	}
+}
+
+func TestPurgeOrgSlotDoesNotClobberActiveSlot(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+
+	sb := &Sandbox{ID: "sbx-live", UserID: "u1", OrgID: "orgA", State: StateCreating}
+	ok, err := st.ReserveUserSlot(ctx, sb)
+	if err != nil || !ok {
+		t.Fatalf("reserve failed: ok=%v err=%v", ok, err)
+	}
+	// While the slot is held by a live sandbox, PurgeOrgSlot must NOT wipe it.
+	if err := st.PurgeOrgSlot(ctx, "u1", "orgA"); err != nil {
+		t.Fatalf("PurgeOrgSlot: %v", err)
+	}
+	got, err := st.UserSlot(ctx, "u1", "orgA")
+	if err != nil || got != "sbx-live" {
+		t.Fatalf("active slot was clobbered: got=%q err=%v", got, err)
+	}
+	// After Delete releases the slot, PurgeOrgSlot drops it from the tracking set cleanly.
+	if err := st.Delete(ctx, sb.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if err := st.PurgeOrgSlot(ctx, "u1", "orgA"); err != nil {
+		t.Fatalf("PurgeOrgSlot after delete: %v", err)
+	}
+	got, _ = st.UserSlot(ctx, "u1", "orgA")
+	if got != "" {
+		t.Fatalf("expected empty slot after delete, got %q", got)
 	}
 }

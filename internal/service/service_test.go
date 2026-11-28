@@ -134,7 +134,7 @@ func TestTeardownSurvivesExpiredCallerContext(t *testing.T) {
 			} else {
 				s.teardownDead(ctx, sb, "test")
 			}
-			slot, _ := s.store.UserSlot(context.Background(), sb.UserID)
+			slot, _ := s.store.UserSlot(context.Background(), sb.UserID, "")
 			record, _ := s.store.Get(context.Background(), sb.ID)
 			if slot != "" || record != nil {
 				t.Fatalf("expired cleanup left slot %q, record %+v", slot, record)
@@ -147,7 +147,7 @@ func TestRecoverInterruptedTeardown(t *testing.T) {
 	s, _, mgr := recoveryService(t)
 	sb := reserveRecoverySandbox(t, s, store.StateError, 0)
 	s.reconcileUserSlot(context.Background(), sb.UserID)
-	slot, _ := s.store.UserSlot(context.Background(), sb.UserID)
+	slot, _ := s.store.UserSlot(context.Background(), sb.UserID, "")
 	record, _ := s.store.Get(context.Background(), sb.ID)
 	if slot != "" || record != nil || len(mgr.deleted) != 1 {
 		t.Fatalf("recovery left slot %q, record %+v", slot, record)
@@ -161,7 +161,7 @@ func TestRecoverMissingRecord(t *testing.T) {
 			redis.Set("sandbox:user-slot:user", "legacy")
 			mgr.live = live
 			s.reconcileUserSlot(context.Background(), "user")
-			slot, _ := s.store.UserSlot(context.Background(), "user")
+			slot, _ := s.store.UserSlot(context.Background(), "user", "")
 			if live == vm.LiveNo {
 				if slot != "" || len(mgr.deleted) != 1 {
 					t.Fatalf("orphan not cleaned: slot %q, deleted %v", slot, mgr.deleted)
@@ -182,7 +182,7 @@ func TestRecoverPreservesActiveCreateAndLiveVM(t *testing.T) {
 				mgr.live = vm.LiveYes
 			}
 			s.reconcileUserSlot(context.Background(), sb.UserID)
-			slot, _ := s.store.UserSlot(context.Background(), sb.UserID)
+			slot, _ := s.store.UserSlot(context.Background(), sb.UserID, "")
 			if slot != sb.ID || len(mgr.deleted) != 0 {
 				t.Fatal("active holder was cleaned")
 			}
@@ -217,7 +217,7 @@ func TestReconcileErrorSlotsAndGarbageCollection(t *testing.T) {
 			if err := s.Reconcile(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			slot, _ := s.store.UserSlot(context.Background(), sb.UserID)
+			slot, _ := s.store.UserSlot(context.Background(), sb.UserID, "")
 			record, _ := s.store.Get(context.Background(), sb.ID)
 			if slot != tc.wantSlot || (record != nil) != tc.wantRecord {
 				t.Fatalf("slot %q record %+v", slot, record)
@@ -234,7 +234,7 @@ func TestCleanupFailureOnlyBlocksPossiblyLiveVM(t *testing.T) {
 			mgr.live = live
 			mgr.deleteFn = func() error { return errors.New("snapshot busy") }
 			s.reconcileUserSlot(context.Background(), sb.UserID)
-			slot, _ := s.store.UserSlot(context.Background(), sb.UserID)
+			slot, _ := s.store.UserSlot(context.Background(), sb.UserID, "")
 			if live == vm.LiveNo && slot != "" {
 				t.Fatalf("dead VM holds slot %q", slot)
 			}
@@ -253,9 +253,40 @@ func TestErrorGarbageCollectionDoesNotDeleteVMOrReuseSlot(t *testing.T) {
 	if err := s.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	slot, _ := s.store.UserSlot(context.Background(), sb.UserID)
+	slot, _ := s.store.UserSlot(context.Background(), sb.UserID, "")
 	record, _ := s.store.Get(context.Background(), sb.ID)
 	if slot != "new" || record != nil {
 		t.Fatalf("GC left slot %q record %+v", slot, record)
+	}
+}
+
+func TestDeviceNameForOrgSlots(t *testing.T) {
+	priv := deviceNameFor("u1", "")
+	orgA := deviceNameFor("u1", "orgA")
+	orgB := deviceNameFor("u1", "orgB")
+	if priv == orgA || orgA == orgB || priv == orgB {
+		t.Fatalf("expected distinct device names: priv=%s orgA=%s orgB=%s", priv, orgA, orgB)
+	}
+	if deviceNameFor("u1", "orgA") != orgA {
+		t.Fatal("deviceNameFor not deterministic")
+	}
+}
+
+func TestCreateRejectsInvalidOrgID(t *testing.T) {
+	svc, _, _ := recoveryService(t)
+	_, err := svc.Create(context.Background(), store.Identity{UserID: "u1"}, "default", "medium", "../escape", vm.Resources{})
+	if !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("expected ErrBadRequest for bad org_id, got %v", err)
+	}
+}
+
+func TestDeleteOrgDataRejectsInvalidIDs(t *testing.T) {
+	svc, _, _ := recoveryService(t)
+	admin := store.Identity{Role: "admin"}
+	if err := svc.DeleteOrgData(context.Background(), admin, "u1", ""); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("expected ErrBadRequest for empty org_id, got %v", err)
+	}
+	if err := svc.DeleteOrgData(context.Background(), admin, "u1", "bad:org"); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("expected ErrBadRequest for colon org_id, got %v", err)
 	}
 }

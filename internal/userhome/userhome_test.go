@@ -97,3 +97,48 @@ func randomBytes(n int) []byte {
 	rand.Read(b)
 	return b
 }
+
+func TestOrgHomeIsolationAndDelete(t *testing.T) {
+	s := New(t.TempDir())
+	privPath, err := s.EnsureDiskFor("u1", "", 8)
+	if err != nil {
+		t.Fatalf("private EnsureDiskFor: %v", err)
+	}
+	orgAPath, err := s.EnsureDiskFor("u1", "orgA", 8)
+	if err != nil {
+		t.Fatalf("orgA EnsureDiskFor: %v", err)
+	}
+	orgBPath, err := s.EnsureDiskFor("u1", "orgB", 8)
+	if err != nil {
+		t.Fatalf("orgB EnsureDiskFor: %v", err)
+	}
+	if privPath == orgAPath || orgAPath == orgBPath {
+		t.Fatalf("expected distinct paths: priv=%s orgA=%s orgB=%s", privPath, orgAPath, orgBPath)
+	}
+	if _, err := s.EnsureDiskFor("u1", "../escape", 8); err == nil {
+		t.Fatal("expected invalid org_id error")
+	}
+	// DeleteOrg removes only orgA
+	if err := s.DeleteOrg("u1", "orgA"); err != nil {
+		t.Fatalf("DeleteOrg: %v", err)
+	}
+	if _, err := os.Stat(orgAPath); !os.IsNotExist(err) {
+		t.Fatalf("orgA still exists after DeleteOrg")
+	}
+	if _, err := os.Stat(privPath); err != nil {
+		t.Fatalf("private missing after DeleteOrg: %v", err)
+	}
+	if _, err := os.Stat(orgBPath); err != nil {
+		t.Fatalf("orgB missing after DeleteOrg: %v", err)
+	}
+	// Delete(userID) removes private and remaining orgs
+	if err := s.Delete("u1"); err != nil {
+		t.Fatalf("Delete user: %v", err)
+	}
+	if _, err := os.Stat(privPath); !os.IsNotExist(err) {
+		t.Fatalf("private survived Delete")
+	}
+	if _, err := os.Stat(orgBPath); !os.IsNotExist(err) {
+		t.Fatalf("orgB survived Delete")
+	}
+}

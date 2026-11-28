@@ -21,9 +21,23 @@ type Store struct {
 
 func New(root string) *Store { return &Store{root: root} }
 
-// Delete permanently removes a user's persistent home image and directory.
+// Delete permanently removes a user's persistent home image(s) — both private
+// and every team org image nested under <root>/<userId>/orgs/.
 func (s *Store) Delete(userID string) error {
-	dir, err := s.dir(userID)
+	dir, err := s.dirFor(userID, "")
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(dir)
+}
+
+// DeleteOrg removes one team's persistent home image for a user (leaving their
+// private home and other teams untouched).
+func (s *Store) DeleteOrg(userID, orgID string) error {
+	if orgID == "" {
+		return fmt.Errorf("org_id required")
+	}
+	dir, err := s.dirFor(userID, orgID)
 	if err != nil {
 		return err
 	}
@@ -31,7 +45,7 @@ func (s *Store) Delete(userID string) error {
 }
 
 // growDisk extends a sparse ext4 image and its filesystem to size bytes. The
-// image is not mounted here (one sandbox per user, called before the VM
+// image is not mounted here (one sandbox per (user, org) slot, called before the VM
 // attaches), so an offline resize2fs is safe; it requires a clean fs, hence
 // the preen fsck first.
 func growDisk(path string, size int64) error {
@@ -52,12 +66,24 @@ func growDisk(path string, size int64) error {
 
 var validID = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
-func (s *Store) dir(userID string) (string, error) {
-	if userID == "" || userID == "." || userID == ".." || len(userID) > 128 || !validID.MatchString(userID) {
+func ValidID(v string) bool {
+	return v != "" && v != "." && v != ".." && len(v) <= 128 && validID.MatchString(v)
+}
+
+func (s *Store) dirFor(userID, orgID string) (string, error) {
+	if !ValidID(userID) {
 		return "", fmt.Errorf("invalid user_id %q", userID)
 	}
-	return filepath.Join(s.root, userID), nil
+	if orgID == "" {
+		return filepath.Join(s.root, userID), nil
+	}
+	if !ValidID(orgID) {
+		return "", fmt.Errorf("invalid org_id %q", orgID)
+	}
+	return filepath.Join(s.root, userID, "orgs", orgID), nil
 }
+
+func (s *Store) dir(userID string) (string, error) { return s.dirFor(userID, "") }
 
 // shrinkHeadroom: a shrink must leave the fs at least this much bigger than
 // its data, so the guest isn't left with a full home (fatal, see EnsureDisk).
@@ -104,9 +130,9 @@ func lastNumber(b []byte) (int64, error) {
 	return n, err
 }
 
-// DiskMiB is the current size of the user's home image (0 if none yet).
-func (s *Store) DiskMiB(userID string) uint64 {
-	dir, err := s.dir(userID)
+// DiskMiBFor is the current size of the home image for (userID, orgID) (0 if none yet).
+func (s *Store) DiskMiBFor(userID, orgID string) uint64 {
+	dir, err := s.dirFor(userID, orgID)
 	if err != nil {
 		return 0
 	}
@@ -117,24 +143,34 @@ func (s *Store) DiskMiB(userID string) uint64 {
 	return uint64(st.Size() / (1024 * 1024))
 }
 
-// ShrinkDisk tries to bring an existing image down to sizeMiB. A no-op when
-// it is already that small or its files don't fit — never loses data.
-func (s *Store) ShrinkDisk(userID string, sizeMiB uint64) error {
-	if s.DiskMiB(userID) <= sizeMiB {
+// DiskMiB is the current size of the user's private home image (0 if none yet).
+func (s *Store) DiskMiB(userID string) uint64 { return s.DiskMiBFor(userID, "") }
+
+// ShrinkDiskFor tries to bring an existing image down to sizeMiB.
+func (s *Store) ShrinkDiskFor(userID, orgID string, sizeMiB uint64) error {
+	if s.DiskMiBFor(userID, orgID) <= sizeMiB {
 		return nil
 	}
-	dir, _ := s.dir(userID)
+	dir, err := s.dirFor(userID, orgID)
+	if err != nil {
+		return err
+	}
 	return shrinkDisk(filepath.Join(dir, "home.img"), int64(sizeMiB)*1024*1024)
 }
 
-// EnsureDisk returns the path to the user's home.img, creating + formatting it
-// (sparse, size_mib ceiling) on first call. Idempotent: an existing image is
-// never reformatted (would destroy user data), but it IS grown to sizeMiB when
-// smaller — e.g. a disk created on a lower tier. A full home is fatal: the
-// entrypoint can't write credentials.json, enrollment fails, the bridge loops
-// on 4401 and the VM dies silently. Never shrinks.
+// ShrinkDisk tries to bring the user's private home image down to sizeMiB.
+func (s *Store) ShrinkDisk(userID string, sizeMiB uint64) error { return s.ShrinkDiskFor(userID, "", sizeMiB) }
+
+// EnsureDisk returns the path to the user's private home.img.
 func (s *Store) EnsureDisk(userID string, sizeMiB uint64) (string, error) {
-	dir, err := s.dir(userID)
+	return s.EnsureDiskFor(userID, "", sizeMiB)
+}
+
+// EnsureDiskFor returns the path to home.img for (userID, orgID), creating +
+// formatting it (sparse, size_mib ceiling) on first call. Idempotent: grows
+// when smaller, never reformats or shrinks.
+func (s *Store) EnsureDiskFor(userID, orgID string, sizeMiB uint64) (string, error) {
+	dir, err := s.dirFor(userID, orgID)
 	if err != nil {
 		return "", err
 	}

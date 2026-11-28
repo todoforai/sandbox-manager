@@ -29,7 +29,8 @@ var (
 	ErrQuota     = errors.New("user already has an active sandbox")
 	ErrAnonymous = errors.New("anonymous users cannot create VM sandboxes")
 	ErrNotFound  = errors.New("sandbox not found")
-	ErrForbidden = errors.New("forbidden")
+	ErrForbidden  = errors.New("forbidden")
+	ErrBadRequest = errors.New("bad request")
 	ErrDiskFull  = errors.New("host disk capacity reached")
 	ErrCapacity  = errors.New("host VM capacity reached")
 	ErrSSH       = errors.New("cloud SSH unavailable")
@@ -72,12 +73,18 @@ func New(cfg *config.Config, st *store.Store, mgr *vm.Manager, homes *userhome.S
 	return &Service{cfg: cfg, store: st, vm: mgr, homes: homes, backend: be, ssh: ssh}
 }
 
-// Create enforces quota (one active sandbox per user) and anonymity, mints an
+// Create enforces per-slot quota (one active sandbox per (user, org) pair) and anonymity, mints an
 // enrollment token, ensures the user's home.img, boots the microVM, and
 // records it. The whole flow is linear because containerd owns recovery.
-func (s *Service) Create(ctx context.Context, id store.Identity, template, size string, res vm.Resources) (*store.Sandbox, error) {
+func (s *Service) Create(ctx context.Context, id store.Identity, template, size, orgID string, res vm.Resources) (*store.Sandbox, error) {
 	if id.IsAnonymous {
 		return nil, ErrAnonymous
+	}
+	if !userhome.ValidID(id.UserID) {
+		return nil, fmt.Errorf("%w: invalid user_id", ErrBadRequest)
+	}
+	if orgID != "" && !userhome.ValidID(orgID) {
+		return nil, fmt.Errorf("%w: invalid org_id", ErrBadRequest)
 	}
 	// Refuse new VMs once the data filesystem is ≥90% full, so provisioning
 	// stops before the host fills (a full disk corrupts in-flight home.img
@@ -117,11 +124,12 @@ func (s *Service) Create(ctx context.Context, id store.Identity, template, size 
 		size = "medium"
 	}
 	sid := newID()
-	deviceName := deviceNameFor(id.UserID)
+	deviceName := deviceNameFor(id.UserID, orgID)
 
 	sb := &store.Sandbox{
 		ID:           sid,
 		UserID:       id.UserID,
+		OrgID:        orgID,
 		Template:     template,
 		Size:         size,
 		Kind:         "vm",
@@ -145,7 +153,7 @@ func (s *Service) Create(ctx context.Context, id store.Identity, template, size 
 		// it's stuck in creating/terminating) — a real quota only counts a
 		// LIVE VM. Reconcile any non-live holders (delete + release), then
 		// retry the reservation once. Only a genuinely live VM yields ErrQuota.
-		s.reconcileUserSlot(ctx, id.UserID)
+		s.reconcileUserSlot(ctx, id.UserID, orgID)
 		if ok, err = s.store.ReserveUserSlot(ctx, sb); err != nil {
 			return nil, err
 		}
@@ -156,8 +164,8 @@ func (s *Service) Create(ctx context.Context, id store.Identity, template, size 
 	releaseSlot := func() {
 		rctx, rcancel := cleanupCtx()
 		defer rcancel()
-		if err := s.store.ReleaseUserSlot(rctx, id.UserID, sid); err != nil {
-			log.Printf("create %s: release user slot %s: %v", sid, id.UserID, err)
+		if err := s.store.ReleaseUserSlot(rctx, id.UserID, sid, orgID); err != nil {
+			log.Printf("create %s: release user slot %s: %v", sid, store.SlotKey(id.UserID, orgID), err)
 		}
 	}
 
@@ -175,21 +183,21 @@ func (s *Service) Create(ctx context.Context, id store.Identity, template, size 
 	// An explicit smaller disk is a request to shrink back: done only when the
 	// files fit, otherwise the disk stays and the record reports its real size.
 	if res.DiskMiB > 0 {
-		if err := s.homes.ShrinkDisk(id.UserID, max(diskSizeMiBForTier(size), res.DiskMiB)); err != nil {
+		if err := s.homes.ShrinkDiskFor(id.UserID, orgID, max(diskSizeMiBForTier(size), res.DiskMiB)); err != nil {
 			log.Printf("create %s: shrink home disk: %v", sid, err)
 		}
 	}
-	homeImg, err := s.homes.EnsureDisk(id.UserID, max(diskSizeMiBForTier(size), res.DiskMiB))
+	homeImg, err := s.homes.EnsureDiskFor(id.UserID, orgID, max(diskSizeMiBForTier(size), res.DiskMiB))
 	if err != nil {
 		failCreate(err)
 		return nil, fmt.Errorf("ensure home disk: %w", err)
 	}
-	sb.DiskMiB = s.homes.DiskMiB(id.UserID)
+	sb.DiskMiB = s.homes.DiskMiBFor(id.UserID, orgID)
 	// NOTE: the token has a short TTL (enrollTTLSec) and is minted before
 	// vm.Create — which includes the image pull. On a cold pull this can eat
 	// into the redeem window; if that proves flaky in practice, pull/cache the
 	// image before minting. Left simple until a live run shows it matters.
-	token, err := s.backend.MintEnrollToken(ctx, id.UserID, sid, enrollTTLSec)
+	token, err := s.backend.MintEnrollToken(ctx, id.UserID, sid, orgID, enrollTTLSec)
 	if err != nil {
 		failCreate(err)
 		return nil, fmt.Errorf("mint enroll token: %w", err)
@@ -313,6 +321,34 @@ func (s *Service) DeleteUserData(ctx context.Context, id store.Identity, userID 
 	return s.homes.Delete(userID)
 }
 
+// DeleteOrgData tears down any sandbox for (userID, orgID), clears its slot,
+// and deletes its persistent team home image. Admin-only (called when a member
+// leaves or is removed from a team).
+func (s *Service) DeleteOrgData(ctx context.Context, id store.Identity, userID, orgID string) error {
+	if !id.IsAdmin() {
+		return ErrForbidden
+	}
+	if !userhome.ValidID(userID) || !userhome.ValidID(orgID) {
+		return fmt.Errorf("%w: invalid user_id or org_id", ErrBadRequest)
+	}
+	all, err := s.store.ListByUserScan(ctx, userID)
+	if err != nil {
+		return err
+	}
+	for _, sb := range all {
+		if sb.OrgID != orgID {
+			continue
+		}
+		if err := s.Delete(ctx, id, sb.ID); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	if err := s.store.PurgeOrgSlot(ctx, userID, orgID); err != nil {
+		return err
+	}
+	return s.homes.DeleteOrg(userID, orgID)
+}
+
 func (s *Service) Delete(ctx context.Context, id store.Identity, sandboxID string) error {
 	sb, err := s.Get(ctx, id, sandboxID)
 	if err != nil {
@@ -371,8 +407,12 @@ func (s *Service) staleDead(ctx context.Context, sb *store.Sandbox) bool {
 // so a retry of ReserveUserSlot can succeed. The
 // grace window in staleDead protects a concurrent in-flight create whose VM
 // hasn't booted yet.
-func (s *Service) reconcileUserSlot(ctx context.Context, userID string) {
-	sid, err := s.store.UserSlot(ctx, userID)
+func (s *Service) reconcileUserSlot(ctx context.Context, userID string, orgID ...string) {
+	org := ""
+	if len(orgID) > 0 {
+		org = orgID[0]
+	}
+	sid, err := s.store.UserSlot(ctx, userID, org)
 	if err != nil || sid == "" {
 		return
 	}
@@ -393,7 +433,7 @@ func (s *Service) reconcileUserSlot(ctx context.Context, userID string) {
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if err := s.store.ReleaseUserSlot(cleanupCtx, userID, sid); err != nil {
+		if err := s.store.ReleaseUserSlot(cleanupCtx, userID, sid, org); err != nil {
 			log.Printf("reconcileUserSlot release %s: %v", sid, err)
 		}
 	} else if sb.State == store.StateError {
@@ -446,7 +486,7 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		// An error can still own its slot after an interrupted teardown. Finish
 		// cleanup immediately; unheld diagnostic tombstones keep their 24h lifetime.
 		if sb.State == store.StateError {
-			holder, err := s.store.UserSlot(ctx, sb.UserID)
+			holder, err := s.store.UserSlot(ctx, sb.UserID, sb.OrgID)
 			if err != nil {
 				log.Printf("reconcile slot %s: %v", sb.UserID, err)
 				continue
@@ -766,13 +806,13 @@ func diskSizeMiBForTier(size string) uint64 {
 	}
 }
 
-// deviceNameFor is stable per user (one VM per user), so the hostname and the
+// deviceNameFor is stable per (user, org) slot (private or team seat), so the hostname and the
 // Device name survive stop/wake cycles instead of changing with every new
 // sandbox ID. `vm_` (not `vm-`): the device name doubles as a tool-call alias
 // suffix (`bash_<name>`) backend-side, so `_` keeps the displayed name
 // identical to the alias.
-func deviceNameFor(userID string) string {
-	h := sha256.Sum256([]byte(userID))
+func deviceNameFor(userID, orgID string) string {
+	h := sha256.Sum256([]byte(store.SlotKey(userID, orgID)))
 	return "vm_" + hex.EncodeToString(h[:])[:8]
 }
 
