@@ -1333,7 +1333,7 @@
     "label": "History",
     "summary": "Search everything said in your past TODOs.",
     "platformAuth": true,
-    "description": "Read-only search over every past TODO message you can see (address `todo/<todoId>:<messageId>`). `search \"<topic>\"` finds by meaning and words, `grep \"<text>\"` the literal text (`-c` counts); `--todo <id>` narrows, `--exclude <address>` pages past what you already read). `get <address>` = full message, `around <address> --before N --after N` = surrounding dialogue.",
+    "description": "Read-only search over every past TODO message you can see (address `todo/<todoId>:<messageId>`). `search \"<topic>\"` finds by meaning and words, `grep \"<text>\"` the literal text (`-c` counts); `--todo <id>` narrows, `--exclude <address>` pages past what you already read. `get <address>` = full message, `around <address> --before N --after N` = surrounding dialogue.",
     "versionCmd": "tfa-memory --version 2>/dev/null | sed -n 1p",
     "preinstallCloud": true,
     "preinstallJarvis": true
