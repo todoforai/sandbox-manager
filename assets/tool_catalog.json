@@ -236,7 +236,7 @@
     "credentialPaths": [
       "~/.config/todoforai/credentials.json"
     ],
-    "description": "AI image generation & editing via TODOFORAI backend. Default nano-banana ($0.02, Nano Banana 2.1 at 1K); nano-banana-pro for complex scenes; gpt-image-2 / gpt-image-2.6 for text-heavy images and infographics. `tfa-imagegen --help` lists models and prices."
+    "description": "AI image generation & editing via TODOFORAI backend. Default nano-banana ($0.02, Nano Banana 2.1 at 1K); nano-banana-pro for complex scenes; gpt-image-2 / gpt-image-2.6 for text-heavy images, infographics, and animated GIFs. `tfa-imagegen --help` lists models and prices."
   },
   "tfa-videogen": {
     "category": "creative",
