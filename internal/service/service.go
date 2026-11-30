@@ -180,6 +180,15 @@ func (s *Service) Create(ctx context.Context, id store.Identity, template, size,
 		releaseSlot()
 	}
 
+	// Held through vm.Create (the loop attach): a backup copy never overlaps a
+	// create, resize or attach of this image (see userhome.LockSlot).
+	unlockHome, err := s.homes.LockSlot(ctx, id.UserID, orgID)
+	if err != nil {
+		failCreate(err)
+		return nil, fmt.Errorf("lock home disk: %w", err)
+	}
+	defer unlockHome()
+
 	// An explicit smaller disk is a request to shrink back: done only when the
 	// files fit, otherwise the disk stays and the record reports its real size.
 	if res.DiskMiB > 0 {
@@ -315,6 +324,11 @@ func (s *Service) DeleteUserData(ctx context.Context, id store.Identity, userID 
 			return err
 		}
 	}
+	// A create that raced the scan above: refuse before dropping its
+	// reservation (homes.Delete re-checks under the lock).
+	if err := s.homes.InUse(userID, ""); err != nil {
+		return err
+	}
 	if err := s.store.PurgeUserIndexes(ctx, userID); err != nil {
 		return err
 	}
@@ -342,6 +356,9 @@ func (s *Service) DeleteOrgData(ctx context.Context, id store.Identity, userID, 
 		if err := s.Delete(ctx, id, sb.ID); err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
+	}
+	if err := s.homes.InUse(userID, orgID); err != nil {
+		return err
 	}
 	if err := s.store.PurgeOrgSlot(ctx, userID, orgID); err != nil {
 		return err

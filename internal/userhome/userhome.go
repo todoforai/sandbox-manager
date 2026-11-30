@@ -2,19 +2,30 @@ package userhome
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Store manages each user's persistent $HOME disk image. Each user gets one
 // home.img (ext4) at <root>/<userId>/home.img, attached to their sandbox VM as
 // an extra drive.
 //
-// Simpler than the old Rust version: NO flock / eviction machinery. The service
-// layer guarantees one sandbox per user, so there is never a second mounter.
+// Simpler than the old Rust version: no eviction machinery. The service layer
+// guarantees one sandbox per user, so there is never a second mounter. The only
+// lock is LockSlot, shared with scripts/backup-homes.sh.
 type Store struct {
 	root string
 }
@@ -28,7 +39,170 @@ func (s *Store) Delete(userID string) error {
 	if err != nil {
 		return err
 	}
-	return os.RemoveAll(dir)
+	// Exclusive on <root>/<user>: no create of any of the user's slots, and no
+	// backup copy of the private image, is in flight.
+	ctx, cancel := context.WithTimeout(context.Background(), deleteLockWait)
+	defer cancel()
+	unlock, err := lockDir(ctx, dir, syscall.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return removeSlot(s.root, dir)
+}
+
+const deleteLockWait = 5 * time.Minute
+
+// removeSlot refuses while any image under dir backs a loop device (a VM
+// still uses it: the caller's teardown raced a create). Otherwise it renames
+// dir to a short top-level <root>/~del-<ns>-<rand> tombstone (one atomic step:
+// scripts/backup-homes.sh never enumerates '~' entries, nor sees a half-deleted
+// slot), then removes it. A tombstone left by a crash is inert.
+func removeSlot(root, dir string) error {
+	if err := inUse(dir); err != nil {
+		return err
+	}
+	tomb := filepath.Join(root, fmt.Sprintf("~del-%d-%d", time.Now().UnixNano(), rand.Uint32()))
+	if err := os.Rename(dir, tomb); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return os.RemoveAll(tomb)
+}
+
+// InUse fails if an image of the slot (user: all of the user's slots) backs a
+// loop device, or if that cannot be determined.
+func (s *Store) InUse(userID, orgID string) error {
+	dir, err := s.dirFor(userID, orgID)
+	if err != nil {
+		return err
+	}
+	return inUse(dir)
+}
+
+func inUse(dir string) error {
+	loop, err := attachedUnder(dir)
+	if err == nil && loop == "" {
+		loop, err = attachedByInode(dir)
+	}
+	if err == nil && loop != "" {
+		err = fmt.Errorf("%s: an image under it is attached to %s (a VM is using it)", dir, loop)
+	}
+	return err
+}
+
+// loopList lists bound loops with their backing file identity (a var for tests).
+var loopList = func() ([]byte, error) {
+	return exec.Command("losetup", "-l", "-J", "-O", "NAME,BACK-MAJ:MIN,BACK-INO").Output()
+}
+
+// attachedByInode matches every file under dir against the device/inode of
+// every bound loop's backing file, so bind-mount and other path aliases are
+// covered. A loop whose backing identity can't be read fails closed.
+func attachedByInode(dir string) (string, error) {
+	out, err := loopList()
+	if err != nil {
+		return "", fmt.Errorf("losetup -l: %w", err)
+	}
+	type loopRow struct {
+		Name   string  `json:"name"`
+		MajMin *string `json:"back-maj:min"`
+		Ino    *uint64 `json:"back-ino"`
+	}
+	var l struct {
+		Loops *[]loopRow `json:"loopdevices"`
+	}
+	if len(bytes.TrimSpace(out)) > 0 {
+		if err := json.Unmarshal(out, &l); err != nil {
+			return "", fmt.Errorf("losetup -l: %w", err)
+		}
+		if l.Loops == nil { // {}, null, {"loopdevices":null}: unknown, not "no loops"
+			return "", fmt.Errorf("losetup -l: no loopdevices list in %q", bytes.TrimSpace(out))
+		}
+	}
+	type fileID struct{ maj, min, ino uint64 }
+	bound := map[fileID]string{}
+	var loops []loopRow
+	if l.Loops != nil {
+		loops = *l.Loops
+	}
+	for _, lp := range loops {
+		if lp.MajMin == nil || lp.Ino == nil {
+			return "", fmt.Errorf("%s: backing file identity unreadable", lp.Name)
+		}
+		// Numeric: some util-linux versions pad BACK-MAJ:MIN.
+		maj, min, ok := strings.Cut(strings.TrimSpace(*lp.MajMin), ":")
+		a, errA := strconv.ParseUint(maj, 10, 32)
+		b, errB := strconv.ParseUint(min, 10, 32)
+		if !ok || errA != nil || errB != nil {
+			return "", fmt.Errorf("%s: malformed backing file identity %q", lp.Name, *lp.MajMin)
+		}
+		bound[fileID{a, b, *lp.Ino}] = lp.Name
+	}
+	var found string
+	err = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			if p == dir && errors.Is(err, os.ErrNotExist) {
+				return filepath.SkipAll
+			}
+			return err
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		var st syscall.Stat_t
+		if err := syscall.Stat(p, &st); err != nil {
+			return err
+		}
+		if n, ok := bound[fileID{uint64(unix.Major(uint64(st.Dev))), uint64(unix.Minor(uint64(st.Dev))), st.Ino}]; ok {
+			found = n
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found, err
+}
+
+// sysBlock is the sysfs loop listing (a var for tests).
+var sysBlock = "/sys/block"
+
+// attachedUnder returns the first loop device whose backing file is under
+// dir (symlinks in dir resolved: sysfs shows the kernel's path). Any read
+// error fails closed.
+func attachedUnder(dir string) (string, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil // no slot, nothing to delete
+	}
+	if err != nil {
+		return "", err
+	}
+	ents, err := os.ReadDir(sysBlock)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range ents {
+		if !strings.HasPrefix(e.Name(), "loop") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(sysBlock, e.Name(), "loop", "backing_file"))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // unbound or detached meanwhile
+		}
+		if err != nil {
+			return "", err
+		}
+		if p := strings.TrimSuffix(string(b), "\n"); strings.HasPrefix(p, real+"/") || strings.HasPrefix(p, dir+"/") {
+			return e.Name(), nil
+		}
+	}
+	return "", nil
 }
 
 // DeleteOrg removes one team's persistent home image for a user (leaving their
@@ -41,7 +215,14 @@ func (s *Store) DeleteOrg(userID, orgID string) error {
 	if err != nil {
 		return err
 	}
-	return os.RemoveAll(dir)
+	ctx, cancel := context.WithTimeout(context.Background(), deleteLockWait)
+	defer cancel()
+	unlock, err := s.LockSlot(ctx, userID, orgID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return removeSlot(s.root, dir)
 }
 
 // growDisk extends a sparse ext4 image and its filesystem to size bytes. The
@@ -146,6 +327,141 @@ func (s *Store) DiskMiBFor(userID, orgID string) uint64 {
 // DiskMiB is the current size of the user's private home image (0 if none yet).
 func (s *Store) DiskMiB(userID string) uint64 { return s.DiskMiBFor(userID, "") }
 
+// LockSlot locks the (user, org) slot, waiting until ctx is done: an exclusive
+// flock on the slot directory (<root>/<user> for the private slot,
+// <root>/<user>/orgs/<org> for a team), plus for a team slot a shared one on
+// <root>/<user>, which Delete takes exclusively. scripts/backup-homes.sh takes
+// the same exclusive lock while it checks and copies an image, so hold it from
+// the first change to the image through its loop attach.
+func (s *Store) LockSlot(ctx context.Context, userID, orgID string) (unlock func(), err error) {
+	udir, err := s.dirFor(userID, "")
+	if err != nil {
+		return nil, err
+	}
+	if orgID == "" {
+		return lockDir(ctx, udir, syscall.LOCK_EX)
+	}
+	dir, err := s.dirFor(userID, orgID)
+	if err != nil {
+		return nil, err
+	}
+	uu, err := lockDir(ctx, udir, syscall.LOCK_SH)
+	if err != nil {
+		return nil, err
+	}
+	ou, err := lockDir(ctx, dir, syscall.LOCK_EX)
+	if err != nil {
+		uu()
+		return nil, err
+	}
+	return func() { ou(); uu() }, nil
+}
+
+// lockDir flocks dir (created if missing), retrying until ctx is done, and
+// makes sure the lock is on the directory the path names now.
+func lockDir(ctx context.Context, dir string, how int) (unlock func(), err error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB)
+		if err == nil {
+			if same, err := sameDir(f, dir); err != nil || !same {
+				f.Close()
+				if err != nil {
+					return nil, err
+				}
+				// replaced (deleted and recreated) while we waited: lock the new one
+				return lockDir(ctx, dir, how)
+			}
+			return func() { f.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			f.Close()
+			return nil, fmt.Errorf("lock %s: %w", dir, err)
+		}
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, fmt.Errorf("home disk busy (backup copying it): %w", ctx.Err())
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+func sameDir(f *os.File, dir string) (bool, error) {
+	a, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	b, err := os.Stat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, os.MkdirAll(dir, 0o755)
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(a, b), nil
+}
+
+// maint runs fn, which modifies the image in dir in place, behind a durable
+// .home-maint marker. The marker stays if fn fails or the process dies; then
+// this slot refuses maintenance, and scripts/backup-homes.sh refuses the image,
+// until an operator has checked the image and removed the marker. Only an
+// undone error (fn durably restored the slot, e.g. removed the image it just
+// created) clears the marker.
+func maint(dir string, fn func() error) error {
+	m := filepath.Join(dir, ".home-maint")
+	f, err := os.OpenFile(m, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("%s exists: an earlier resize/create of this home disk was interrupted; check the image, then remove the marker", m)
+	}
+	if err != nil {
+		return err
+	}
+	f.Close()
+	if err := syncDir(dir); err != nil {
+		return err
+	}
+	if err := fn(); err != nil {
+		var u undone
+		if errors.As(err, &u) && os.Remove(m) == nil {
+			syncDir(dir) // best effort: a marker that comes back only blocks retries
+		}
+		return err
+	}
+	if err := os.Remove(m); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+// undone wraps a maintenance error after which the slot is durably as before.
+type undone struct{ error }
+
+func (u undone) Unwrap() error { return u.error }
+
+// removeNew durably removes an image this create made, then reports err as undone.
+func removeNew(path string, err error) error {
+	if os.Remove(path) != nil || syncDir(filepath.Dir(path)) != nil {
+		return err
+	}
+	return undone{err}
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
 // ShrinkDiskFor tries to bring an existing image down to sizeMiB.
 func (s *Store) ShrinkDiskFor(userID, orgID string, sizeMiB uint64) error {
 	if s.DiskMiBFor(userID, orgID) <= sizeMiB {
@@ -155,7 +471,7 @@ func (s *Store) ShrinkDiskFor(userID, orgID string, sizeMiB uint64) error {
 	if err != nil {
 		return err
 	}
-	return shrinkDisk(filepath.Join(dir, "home.img"), int64(sizeMiB)*1024*1024)
+	return maint(dir, func() error { return shrinkDisk(filepath.Join(dir, "home.img"), int64(sizeMiB)*1024*1024) })
 }
 
 // ShrinkDisk tries to bring the user's private home image down to sizeMiB.
@@ -169,6 +485,9 @@ func (s *Store) EnsureDisk(userID string, sizeMiB uint64) (string, error) {
 // EnsureDiskFor returns the path to home.img for (userID, orgID), creating +
 // formatting it (sparse, size_mib ceiling) on first call. Idempotent: grows
 // when smaller, never reformats or shrinks.
+// openNew creates a new image (a var for tests).
+var openNew = os.OpenFile
+
 func (s *Store) EnsureDiskFor(userID, orgID string, sizeMiB uint64) (string, error) {
 	dir, err := s.dirFor(userID, orgID)
 	if err != nil {
@@ -178,29 +497,47 @@ func (s *Store) EnsureDiskFor(userID, orgID string, sizeMiB uint64) (string, err
 		return "", err
 	}
 	path := filepath.Join(dir, "home.img")
-	if st, err := os.Stat(path); err == nil {
+	if _, err := os.Stat(filepath.Join(dir, ".home-maint")); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			err = fmt.Errorf("%s/.home-maint exists: an earlier resize/create of this home disk was interrupted; check the image, then remove the marker", dir)
+		}
+		return "", err
+	}
+	st, err := os.Stat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err // never (re)create over an image we could not stat
+	}
+	if err == nil {
 		want := int64(sizeMiB) * 1024 * 1024
 		if st.Size() < want {
-			if err := growDisk(path, want); err != nil {
+			if err := maint(dir, func() error { return growDisk(path, want) }); err != nil {
 				return "", err
 			}
 		}
 		return path, nil
 	}
-	f, err := os.Create(path)
+	err = maint(dir, func() error {
+		f, err := openNew(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+		if err != nil { // e.g. ENOSPC on inodes: undone only if provably nothing was created
+			if _, e := os.Lstat(path); errors.Is(e, os.ErrNotExist) && syncDir(dir) == nil {
+				return undone{err}
+			}
+			return err
+		}
+		if err := f.Truncate(int64(sizeMiB) * 1024 * 1024); err != nil {
+			f.Close()
+			return removeNew(path, err)
+		}
+		f.Close()
+		// lazy init keeps mkfs near-instant on a large sparse file.
+		cmd := exec.Command("mkfs.ext4", "-F", "-E", "lazy_itable_init=1,lazy_journal_init=1", path)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return removeNew(path, fmt.Errorf("mkfs.ext4: %v: %s", err, out))
+		}
+		return nil
+	})
 	if err != nil {
 		return "", err
-	}
-	if err := f.Truncate(int64(sizeMiB) * 1024 * 1024); err != nil {
-		f.Close()
-		return "", err
-	}
-	f.Close()
-	// lazy init keeps mkfs near-instant on a large sparse file.
-	cmd := exec.Command("mkfs.ext4", "-F", "-E", "lazy_itable_init=1,lazy_journal_init=1", path)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		os.Remove(path)
-		return "", fmt.Errorf("mkfs.ext4: %v: %s", err, out)
 	}
 	return path, nil
 }

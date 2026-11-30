@@ -42,7 +42,7 @@ preflight() {
     ssh "$SERVER" 'bash -s' <<'EOF'
         set -e
         miss=0
-        chk() { if eval "$2"; then echo "✅ $1"; else echo "❌ $1 — run scripts/spike-kata-fc.sh"; miss=1; fi; }
+        chk() { if eval "$2"; then echo "✅ $1"; else echo "❌ $1 — ${3:-run scripts/spike-kata-fc.sh}"; miss=1; fi; }
         chk "containerd socket"  '[ -S /run/containerd/containerd.sock ]'
         chk "ctr CLI"            'command -v ctr >/dev/null'
         chk "kata-runtime"       '[ -x /opt/kata/bin/kata-runtime ]'
@@ -51,7 +51,9 @@ preflight() {
         chk "CNI bridge plugin"  '[ -x /opt/cni/bin/bridge ]'
         chk "/dev/kvm"           '[ -e /dev/kvm ]'
         chk "devmapper plugin"   'ctr plugin ls 2>/dev/null | grep -qi devmapper'
-        [ "$miss" = 0 ] || { echo "Host not provisioned for the Go/Kata stack — aborting."; exit 1; }
+        # backup-homes.sh publishes by rename only (mv --no-copy, coreutils >= 9.2)
+        chk "mv --no-copy"       't=$(mktemp -d) && touch "$t/a" "$t/c" && mkdir "$t/d" && mv --no-copy -T -- "$t/a" "$t/b" && mv --no-copy -n -- "$t/c" "$t/d/" && [ -e "$t/b" ] && [ -e "$t/d/c" ] && [ ! -e "$t/a" ] && [ ! -e "$t/c" ]; r=$?; rm -rf "$t"; [ "$r" = 0 ]' "needs GNU coreutils >= 9.2"
+        [ "$miss" = 0 ] || { echo "Host not ready — aborting before any change."; exit 1; }
         echo "✅ host ready"
 EOF
 }
@@ -66,6 +68,11 @@ deploy() {
         REPO="$REPO" DEPLOY_PATH="$DEPLOY_PATH" PORT="$PORT" KEEP="$KEEP_RELEASES" \
         'bash -s' <<'EOF'
         set -e
+        # One deploy or rollback at a time on this host, held from before the
+        # release switch until the timer decision (released at exit).
+        exec 7>>/run/sandbox-manager-release.lock || { echo "❌ cannot open /run/sandbox-manager-release.lock"; exit 1; }
+        flock -w 600 7 || { echo "❌ another deploy/rollback holds /run/sandbox-manager-release.lock"; exit 1; }
+        pm2() { command pm2 "$@" 7>&-; }   # the pm2 daemon must not inherit the lock
         REL_DIR="$DEPLOY_PATH/releases/$RELEASE"
 
         mkdir -p "$DEPLOY_PATH/releases" "$DEPLOY_PATH/shared"
@@ -173,6 +180,32 @@ UNIT
 
         # Nightly off-host backup of the per-user home.img files (VM /root and
         # /home). No-op until /etc/default/home-backup exists (see the script).
+        # The new script relies on the new manager's slot lock: drain any run,
+        # keep the timer off across the switch, enable it only once the new
+        # manager is healthy (any earlier exit leaves it off, and says so).
+        if systemctl cat home-backup.timer >/dev/null 2>&1; then
+            systemctl disable --now home-backup.timer || { echo "❌ could not stop home-backup.timer"; exit 1; }
+        fi
+        trap '[ "${HB_TIMER:-}" = on ] || echo "⚠️  home-backup.timer is OFF: enable it (systemctl enable --now home-backup.timer) only once a lock-aware manager is healthy"' EXIT
+        # Drained = no queued/running job AND inactive|failed: the timer may
+        # already have queued a start (e.g. behind a pending containerd start).
+        # A start job still waiting (no process yet) is cancelled; a running one
+        # is waited for.
+        while :; do
+            HB_JOBS=$(systemctl list-jobs --no-legend --plain home-backup.service) || { echo "❌ cannot list home-backup.service jobs"; exit 1; }
+            HB_STATE=$(systemctl show -p ActiveState --value home-backup.service) || { echo "❌ cannot read home-backup.service state"; exit 1; }
+            case $HB_JOBS:$HB_STATE in :inactive|:failed) break;; esac
+            HB_QUEUED=$(awk '$2 == "home-backup.service" && $3 == "start" && $4 == "waiting" {print $1}' <<<"$HB_JOBS")
+            case $HB_QUEUED:$HB_STATE in ?*:inactive|?*:failed)
+                echo "Cancelling queued home-backup.service start job $HB_QUEUED"
+                systemctl cancel $HB_QUEUED || { echo "❌ could not cancel home-backup.service job $HB_QUEUED"; exit 1; }
+                continue;; esac
+            echo "Waiting for home-backup.service ($HB_STATE${HB_JOBS:+; job: $HB_JOBS}) to finish..."; sleep 30
+        done
+        # A run that could not confirm its thaw leaves this record: thaw first.
+        if [ -e /run/home-backup.frozen ]; then
+            /usr/local/sbin/backup-homes.sh --recover || { echo "❌ a VM may still be frozen ($(cat /run/home-backup.frozen)): thaw it, then rerun"; exit 1; }
+        fi
         echo "Installing home-backup.timer (nightly home.img backup)..."
         install -m 0755 "$REL_DIR/scripts/backup-homes.sh" /usr/local/sbin/backup-homes.sh
         cat > /etc/systemd/system/home-backup.service <<UNIT
@@ -185,6 +218,13 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/backup-homes.sh
+# Runs even when the script was killed (timeout, OOM, stop): thaws the VM it
+# recorded as frozen; fails the unit if that cannot be confirmed.
+ExecStopPost=/usr/local/sbin/backup-homes.sh --recover
+# A hung step must not keep a VM frozen forever: SIGTERM, then ExecStopPost.
+TimeoutStartSec=6h
+# Bound for --recover after a kill (lock wait 300 s + 5 tries x 4 RPCs x 25 s).
+TimeoutStopSec=20min
 # restic keeps its index/tree cache in \$HOME/.cache/restic; without HOME every
 # run re-reads repo metadata over sftp.
 Environment=HOME=/root
@@ -207,7 +247,7 @@ Persistent=true
 WantedBy=timers.target
 UNIT
         systemctl daemon-reload
-        systemctl enable --now home-backup.timer || echo "⚠️ could not enable home-backup.timer"
+        echo "home-backup.timer stays off until the new manager is healthy"
 
         echo "Reloading sandbox-manager under pm2..."
         cd "$DEPLOY_PATH/current"
@@ -244,6 +284,21 @@ UNIT
         UID_=$([ -n "$PID" ] && awk '/^Uid:/{print $2}' /proc/$PID/status 2>/dev/null || echo "?")
         [ "$UID_" = "0" ] || { echo "❌ sandbox-manager not running as root (uid=$UID_) — check sudoers + ecosystem.config.js"; exit 1; }
         echo "✅ running as root (pid=$PID)"
+        # /health may come from an old manager still holding :$PORT: the timer
+        # needs proof that the listener is the new release's process (pm2 runs
+        # it through sudo, so it is the pm2 pid or that pid's child), else off.
+        REL_REAL=$(readlink -f "$REL_DIR")
+        for i in $(seq 1 30); do
+            PID=$(pm2 pid sandbox-manager 2>/dev/null | tr -d '[:space:]')   # fresh: pm2 may have restarted it
+            ROWS=$(ss -Hltnp "sport = :$PORT"); LPID=$(grep -o 'pid=[0-9]*' <<<"$ROWS" | cut -d= -f2 | xargs)
+            [ "$(grep -c . <<<"$ROWS")" -eq 1 ] && [ -n "$LPID" ] && [ "$LPID" = "${LPID%% *}" ] && [ -n "$PID" ] &&
+                [ "$(awk '/^Uid:/{print $2}' "/proc/$LPID/status" 2>/dev/null)" = 0 ] && { [ "$LPID" = "$PID" ] || [ "$(awk '/^PPid:/{print $2}' "/proc/$LPID/status" 2>/dev/null)" = "$PID" ]; } &&
+                [ "$(readlink "/proc/$LPID/exe")" = "$REL_REAL/sandbox-manager" ] && [ "$(readlink "/proc/$LPID/cwd")" = "$REL_REAL" ] && break
+            [ "$i" -eq 30 ] && { echo "❌ :$PORT listener (pid ${LPID:-none}) is not the new release's process (pm2 pid $PID, $REL_REAL)"; exit 1; }
+            sleep 1
+        done
+        echo "✅ :$PORT served by pid $LPID of $REL_REAL"
+        systemctl enable --now home-backup.timer && HB_TIMER=on && echo "✅ home-backup.timer enabled" || { systemctl disable --now home-backup.timer; echo "❌ could not enable home-backup.timer (left disabled)"; exit 1; }
 
         # Non-failing template gate: healthy but empty registry → every create 400s.
         TPL=$(curl -sf "http://127.0.0.1:$PORT/templates" || echo '[]')
@@ -298,6 +353,36 @@ rollback() {
     log "Rolling back..."
     ssh "$SERVER" "DEPLOY_PATH='$DEPLOY_PATH' TARGET='${2:-}' bash -s" <<EOF
         $(declare -f rollback_release)
+        # One deploy or rollback at a time on this host, held from before the
+        # release switch until the timer decision (released at exit).
+        exec 7>>/run/sandbox-manager-release.lock || { echo "❌ cannot open /run/sandbox-manager-release.lock"; exit 1; }
+        flock -w 600 7 || { echo "❌ another deploy/rollback holds /run/sandbox-manager-release.lock"; exit 1; }
+        pm2() { command pm2 "\$@" 7>&-; }   # the pm2 daemon must not inherit the lock
+        # The backup script needs the lock-aware manager; after a rollback the
+        # timer stays off until an operator re-enables it.
+        # Also drain a running backup before the manager switch.
+        if systemctl cat home-backup.timer >/dev/null 2>&1; then
+            systemctl disable --now home-backup.timer || { echo "❌ could not stop home-backup.timer"; exit 1; }
+        fi
+        # Drained = no queued/running job AND inactive|failed: the timer may
+        # already have queued a start (e.g. behind a pending containerd start).
+        # A start job still waiting (no process yet) is cancelled; a running one
+        # is waited for.
+        while :; do
+            HB_JOBS=\$(systemctl list-jobs --no-legend --plain home-backup.service) || { echo "❌ cannot list home-backup.service jobs"; exit 1; }
+            HB_STATE=\$(systemctl show -p ActiveState --value home-backup.service) || { echo "❌ cannot read home-backup.service state"; exit 1; }
+            case \$HB_JOBS:\$HB_STATE in :inactive|:failed) break;; esac
+            HB_QUEUED=\$(awk '\$2 == "home-backup.service" && \$3 == "start" && \$4 == "waiting" {print \$1}' <<<"\$HB_JOBS")
+            case \$HB_QUEUED:\$HB_STATE in ?*:inactive|?*:failed)
+                echo "Cancelling queued home-backup.service start job \$HB_QUEUED"
+                systemctl cancel \$HB_QUEUED || { echo "❌ could not cancel home-backup.service job \$HB_QUEUED"; exit 1; }
+                continue;; esac
+            echo "Waiting for home-backup.service (\$HB_STATE\${HB_JOBS:+; job: \$HB_JOBS}) to finish..."; sleep 30
+        done
+        if [ -e /run/home-backup.frozen ]; then
+            /usr/local/sbin/backup-homes.sh --recover || { echo "❌ a VM may still be frozen (\$(cat /run/home-backup.frozen)): thaw it, then rerun"; exit 1; }
+        fi
+        echo "⚠️  home-backup.timer is OFF after rollback (re-enable by hand once a lock-aware manager runs)"
         rollback_release "$DEPLOY_PATH" "$RESTART_CMD" "\${TARGET}"
         for i in \$(seq 1 30); do
             curl -sf http://127.0.0.1:$PORT/health >/dev/null 2>&1 && { echo "✅ healthy"; exit 0; }
