@@ -204,7 +204,7 @@ func (s *Service) Create(ctx context.Context, id store.Identity, template, size,
 	}
 
 	created, err := s.vm.Create(ctx, vm.Spec{
-		ID: sid, UserID: id.UserID, Template: template, Size: size, Resources: res,
+		ID: sid, UserID: id.UserID, OrgID: orgID, Template: template, Size: size, Resources: res,
 		EnrollToken: token, HomeImg: homeImg, DeviceName: deviceName,
 	})
 	if err != nil {

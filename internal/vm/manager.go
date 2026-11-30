@@ -180,6 +180,7 @@ func machineResourceAnnotations(size string, r Resources) map[string]string {
 type Spec struct {
 	ID          string
 	UserID      string // owner — stamped as a container label for recovery
+	OrgID       string // team slot ("" = private) — stamped as a container label
 	Template    string // stamped as a container label
 	Size        string // stamped as a container label
 	Resources   Resources
@@ -363,6 +364,7 @@ func (m *Manager) Create(ctx context.Context, s Spec) (*Created, error) {
 		containerd.WithContainerLabels(map[string]string{
 			"todoforai.sandbox":  "true",
 			"todoforai.user_id":  s.UserID,
+			"todoforai.org_id":   s.OrgID, // "" = the private slot; the home backup keys running VMs by user+org
 			"todoforai.template": s.Template,
 			"todoforai.size":     s.Size,
 		}),

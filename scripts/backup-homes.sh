@@ -8,7 +8,8 @@
 # 2. restic backs up the whole mirror (unchanged files are skipped by
 #    metadata; the images are sparse, their zero runs dedupe to one chunk),
 #    one snapshot per night, then applies retention.
-# Restore one user: restic restore latest --include /<userId>.img --target /tmp/r
+# Mirror names: <userId>.img (private VM), <userId>.orgs.<orgId>.img (team VM).
+# Restore one: restic restore latest --include /<userId>.img --target /tmp/r
 #
 # Config: /etc/default/home-backup (RESTIC_REPOSITORY, RESTIC_PASSWORD_FILE,
 # optional RESTIC_* env). Without it this is a no-op, so deploy can always
@@ -24,18 +25,23 @@ MIRROR=${MIRROR_DIR:-/data/home-backup-mirror}
 NS=${CONTAINERD_NAMESPACE:-sandbox}
 mkdir -p "$MIRROR"
 
-# userId -> running container, to freeze its /root while copying.
+# Mirror name (see above) -> running container, to freeze its /root while copying.
 declare -A vm
 while read -r c; do
-    u=$(ctr -n "$NS" c info "$c" 2>/dev/null | jq -r '.Labels["todoforai.user_id"] // empty') || continue
-    [ -n "$u" ] && vm[$u]=$c
+    k=$(ctr -n "$NS" c info "$c" 2>/dev/null | jq -r '.Labels as $l | ($l["todoforai.user_id"] // "")
+        | if . == "" then "" elif ($l["todoforai.org_id"] // "") == "" then . else . + ".orgs." + $l["todoforai.org_id"] end') || continue
+    [ -n "$k" ] && vm[$k]=$c
 done < <(ctr -n "$NS" t ls | awk 'NR>1 && $3=="RUNNING" {print $1}')
 
 guest() { timeout 20 ctr -n "$NS" t exec --exec-id "bk$RANDOM$RANDOM" "$1" fsfreeze "$2" /root; }
 
 copied=0 failed=0
-for img in "$HOMES"/*/home.img; do
-    u=$(basename "$(dirname "$img")")
+# Mirror name -> source image, for both private and team homes.
+name() { local r=${1#"$HOMES"/}; r=${r%/home.img}; echo "${r//\//.}"; }
+src() { local n=${1%.img}; echo "$HOMES/${n//.//}/home.img"; }
+for img in "$HOMES"/*/home.img "$HOMES"/*/orgs/*/home.img; do
+    [ -e "$img" ] || continue
+    u=$(name "$img")
     dst=$MIRROR/$u.img
     [ -e "$dst" ] && [ ! "$img" -nt "$dst" ] && continue   # unchanged since last mirror
     c=${vm[$u]:-}
@@ -50,7 +56,7 @@ done
 # Users whose home was deleted drop out of the mirror (kept in older snapshots).
 for m in "$MIRROR"/*.img; do
     [ -e "$m" ] || continue
-    [ -e "$HOMES/$(basename "$m" .img)/home.img" ] || rm -f "$m"
+    [ -e "$(src "$(basename "$m")")" ] || rm -f "$m"
 done
 echo "home-backup: mirrored $copied changed image(s), $failed failed"
 
