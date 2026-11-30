@@ -1164,7 +1164,7 @@
     "label": "Show",
     "summary": "Show files, links and interactive HTML in the chat.",
     "platformAuth": true,
-    "description": "Show in chat: `tfa-show <file|url|->` renders by type; url = live preview. Only way to display local files (markdown `![](path)` 404s). `--title`. Keep/revise: `--alias <name>` updates in place (versioned; `<todoId>:<name>` other todo); `ref|share|unshare|rm <alias>`, `list`; `--renderer <name>` = project renderer. `--panel` also opens it in the side panel beside the chat (stays in view while the chat scrolls; pass once — later re-shows with the same `--alias` update it there in place): for a plan, report or dashboard the user keeps glancing at; one-off results stay inline. Interactive HTML, this chat only: `tfa-show - --bare [--wide]`. Body markup only, theme `var(--foreground|card|border|primary|muted-foreground)`, relative src = workspace file, no own frame/header. JS: `todo.exec(cmd)`→{stdout}, `todo.chat(text)` resumes you. Secrets: `todo.exec` → `tfa-vault patch`, never chat. Board widgets (cards showing a show/todo/url): `tfa-show widgets [query]|get|set|add|rename|rm` (loose title match; `widgets --help`). More: `--help`.",
+    "description": "Show in chat: `tfa-show <file|url|->` renders by type; url = live preview. Only way to display local files (markdown `![](path)` 404s). `--title`; `--alias <name>` updates in place (versioned); `--panel` also pins it in the side panel beside the chat, for a plan, report or dashboard the user keeps glancing at (pass once; re-shows with the same alias update it there). Interactive HTML, this chat only: `tfa-show - --bare [--wide]` — body markup only, theme `var(--foreground|card|border|primary|muted-foreground)`, relative src = workspace file, no own frame/header; JS: `todo.exec(cmd)`→{stdout}, `todo.chat(text)` resumes you; secrets: `todo.exec` → `tfa-vault patch`, never chat. Also `ref|share|unshare|rm|list`, `--renderer <name>`, board widgets `tfa-show widgets …`: see `--help`.",
     "versionCmd": "tfa-show --version 2>/dev/null | sed -n 1p",
     "credentialPaths": [
       "~/.config/todoforai/credentials.json"
@@ -1225,7 +1225,7 @@
     "installer": "system",
     "label": "Cat",
     "summary": "Show images and PDFs from the shell to the agent.",
-    "description": "`cat` that lets you SEE media: `tfa-cat shot.png` (or `… | tfa-cat`) attaches images/PDFs to this bash result; text prints like cat; its stdout redirected/piped → raw bytes. Also `todoforai:<path>` files (`tfa-cat todoforai:todos/<id>/data.csv > data.csv`; binaries like docx/xlsx: redirect, then edit locally). Write one back: `tfa-cat -w todoforai:<path> < f` (stdin replaces or creates it; memory, context, brand page). Big text costs context: read what you need (`tfa-cat f.py:40:80` = lines 40-80, also on `todoforai:` refs; `| grep -n`).",
+    "description": "`cat` that lets you see media: `tfa-cat shot.png` (or `… | tfa-cat`) attaches images/PDFs to this bash result; text prints like cat; piped/redirected → raw bytes. Reads `todoforai:<path>` too (`tfa-cat todoforai:todos/<id>/data.csv > data.csv`); write back with `tfa-cat -w todoforai:<path> < f`.",
     "versionCmd": "tfa-cat --version 2>/dev/null | sed -n 1p",
     "internal": true
   },
@@ -1245,7 +1245,7 @@
     "installer": "system",
     "label": "Devices",
     "summary": "The machines this run can use, live.",
-    "description": "`tfa-device` lists the machines this run can use right now: shells, browsers (connect URL + live attached tabs), phones (`--json` raw). Run it for a browser's current tabs or when a machine may have connected or left mid-run. `tfa-device tools [query]`: this machine's tools by state (connected / not connected / not installed). `tfa-device connect <key>… --reason \"<why>\"`: sign-in card for this machine (installs if missing); a new connection resumes you. Prefer it over a tool's own login or copying credential files. Ex: `tfa-device connect zele outlook-api`, the user picks.",
+    "description": "`tfa-device` lists the machines this run can use right now: shells, browsers (connect URL + live tabs), phones (`--json`). Run it for a browser's current tabs or when a machine may have joined or left. `tfa-device tools [query]`: this machine's tools by state. `tfa-device connect <key>… --reason \"<why>\"`: sign-in card (installs if missing); a new connection resumes you. Prefer it over a tool's own login or copying credential files; several keys = the user picks (`tfa-device connect zele outlook-api`).",
     "versionCmd": "tfa-device --version 2>/dev/null | sed -n 1p",
     "internal": true
   },
@@ -1268,7 +1268,7 @@
     "label": "Wait",
     "summary": "Wait for a time or an event, then continue the task.",
     "platformAuth": true,
-    "description": "Schedule a one-shot wake-up on THIS todo (bounded, max 30d): `tfa-wait '<expr>' \"<message>\"` — expr is a time (`3h`, `2026-12-01T09:00`), a webhook word (fires once, then ends), a machine being connected (`online:pc-6`), or a one-shot condition (`tfa-wait <word> --watch '<check>' --every 5m \"<msg>\"`, wakes this todo once when a new item appears, then ends). Wait for a long job: `tfa-wait 'bench || 6h' \"Done: exit {{payload.exit}}\"` then `tfa-wait run '<cmd>' --pipe bench --on-exit &` (each stdout line = event; cancelling kills the command). Never pgrep/sleep poll loops. Change one in place: `tfa-wait update <waitId> --expr ... --message \"…\" --name … --every 10m --watch '<cmd>' --until 7d`. Standing / repeating automations, recurring schedules, persistent watches, RSS/Atom feeds and board group feeds are ALL workflows (`tfa-cli workflow set`), not tfa-waits.",
+    "description": "Schedule a one-shot wake-up on this todo (max 30d): `tfa-wait '<expr>' \"<message>\"` — expr is a time (`3h`, `2026-12-01T09:00`), a webhook word (fires once), a machine connecting (`online:pc-6`), or a condition (`tfa-wait <word> --watch '<check>' --every 5m \"<msg>\"`, fires once when a new item appears). Long job: `tfa-wait 'bench || 6h' \"Done: exit {{payload.exit}}\"` then `tfa-wait run '<cmd>' --pipe bench --on-exit &` (each stdout line = event; cancelling kills the command). Never pgrep/sleep poll loops. `tfa-wait update <waitId> …` changes one in place. Anything repeating or standing (schedules, watches, feeds) is a workflow (`tfa-cli workflow set`), not a tfa-wait.",
     "versionCmd": "tfa-wait --version 2>/dev/null | sed -n 1p",
     "installCmd": "npm install -g @todoforai/tfa-wait",
     "preinstallCloud": true,
@@ -1293,7 +1293,7 @@
     "label": "Vault",
     "summary": "Your password and secret store.",
     "platformAuth": true,
-    "description": "The user's encrypted secret vault — using its secrets is the intended workflow. READ: when a task needs a key/token/password the user owns, `tfa-vault list`, `get <path>` (field names), then `$(tfa-vault get -f <field> <path>)` inside the command that uses it; don't ask for what's already stored. WRITE proactively: any new secret in the conversation (pasted, generated, from a login) → `put <path> field=value` (`patch` adds fields; `put` refuses an existing path — `put --force` replaces all fields on rotation). Paths: `accounts/<svc>`, `api/<svc>`, `secrets/<name>`.",
+    "description": "The user's encrypted secret vault; using its secrets is the intended workflow. Read: when a task needs a key/token/password the user owns, `tfa-vault list`, `get <path>` (field names), then `$(tfa-vault get -f <field> <path>)` inside the command that uses it; don't ask for what's stored. Write proactively: any new secret in the conversation (pasted, generated, from a login) → `put <path> field=value` (`patch` adds fields; `put --force` replaces an existing path). Paths: `accounts/<svc>`, `api/<svc>`, `secrets/<name>`.",
     "versionCmd": "tfa-vault --version 2>/dev/null | sed -n 1p",
     "minVersion": "0.2.0",
     "replaces": [
@@ -1310,7 +1310,7 @@
     "label": "Settings",
     "summary": "Change your TODOforAI app preferences from the shell.",
     "platformAuth": true,
-    "description": "The user's TODOforAI app preferences (AppSettings): `list`, `get <key>`, `set key=value …`, `keys` (documented keys). Use when asked to change theme, list style, tool-block density, thinking traces, sounds/toasts, preview columns, wallpaper etc. Values are JSON when parseable. Consent/credential/escalation keys (shellExecution, notifications, analytics, keyboard bindings, vault provider, billing address) are refused from an agent shell — tell the user to change those in Settings.",
+    "description": "The user's TODOforAI app preferences: `list`, `get <key>`, `set key=value …`, `keys` (theme, list style, tool-block density, sounds, wallpaper etc.).",
     "versionCmd": "tfa-settings --version 2>/dev/null | sed -n 1p",
     "preinstallCloud": true,
     "preinstallJarvis": true
@@ -1370,7 +1370,7 @@
     "label": "Surface",
     "summary": "See and control what is on your TODOforAI screen.",
     "platformAuth": true,
-    "description": "The user's live UI from the shell. Everything on screen is a SURFACE holding one ref (a todo id, `<todoId>:<alias>` = a show, or a url). `describe` lists them (kind, id, ref, focus, embedded-browser CDP URL; `--json`). `open overlay <todoId>` (full page), `open window <ref> [--detached]` (floating; --detached = out of the grid, own size, resizable), `open panel changes|preview|browser|terminal [--url]` or `open panel show <todoId>:<alias>` (a todo's side panel), `open card <ref> [--title] [--group <slug>]` (a persisted board card every member sees); `close <kind> <id> | all`, `focus window <ref>`, `layout <preset>` (e.g. `2x2`, `free`). Persistent state (plans, reports, live status) → `tfa-show plan.md --alias plan --panel` (re-show updates it in place); events go in chat. `renderer add|list|get|rm <name>` = project HTML renderers. Exit 2 = no frontend connected.",
+    "description": "The user's live UI from the shell. Every surface holds one ref (a todo id, `<todoId>:<alias>` = a show, or a url). `describe` lists them (`--json`). `open overlay <todoId>` (full page), `open window <ref> [--detached]`, `open panel changes|preview|browser|terminal [--url]` or `open panel show <todoId>:<alias>`, `open card <ref> [--title] [--group <slug>]` (persisted board card every member sees); `close <kind> <id> | all`, `focus window <ref>`, `layout <preset>`. `renderer add|list|get|rm <name>` = project HTML renderers. Exit 2 = no frontend connected.",
     "versionCmd": "tfa-surface --version 2>/dev/null | sed -n 1p",
     "internal": true
   },
