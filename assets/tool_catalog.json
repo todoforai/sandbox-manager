@@ -674,6 +674,7 @@
     "label": "TODOforAI",
     "summary": "Create and follow up on your TODOs, and show results in the chat.",
     "description": "Manage the user's own TODOforAI tasks (not code `// TODO` comments). `tfa-cli \"prompt\"` creates a real TODO with its own agent and chat (`-n` wait for it, `--no-watch`, `--draft`, `--schedule \"YYYY-MM-DD HH:MM\"|+2h`, `--project/--agent/--model`, `--resume <id>`); `addmessage <id> \"text\"`, `start-now <id>`. `list [--status open] [--json]`, `--inspect <id>`. Edit without opening: `status <id> DONE|READY|CANCELLED|ARCHIVED|DELETED` (`todo restore <id>` undoes a delete), `todo set <id|-> title=… group=… section=… star=true start=… deadline=… schedule=… agent=…`, `todo comment <id|-> \"text\"` (people read it, agents don't), `todo html <id|-> [file|-]` = live HTML in its board row (max 160px tall). One id each: loop over `list --json | jq -r '.items[].id'` for many. `workflow [query]|get|set|on|off|rm` = all standing automations: repeating schedules, watches, RSS feeds, board group feeds, multi-step flows; `todo workflow|next <id>` moves a todo through one. Notes = the note cards on the project board (\"Notes\"/\"jegyzet\" never means local files): `notes [query]`, `notes get|append|edit <title> -- \"text\"`, `notes new \"<title>\" -- \"text\"`; titles match loosely. Also `project set|settings|groups`, `agent create|update|delete`, `inbox`, `notify \"Title\" \"msg\" [--to <email>]`, `memory sync` (project memory/context as git), `audit export|schema` (the project's audit log as JSONL). `machine size --disk 20` from an agent shell only posts an approval card: end your turn. `<command> --help` has the details.",
+    "brief": "The user's own TODOforAI tasks (not code `// TODO` comments). `tfa-cli \"prompt\"` creates a real TODO with its own agent and chat (`-n` waits for it); `list [--json]`, `--inspect <id>`, `status <id> DONE|READY|CANCELLED|ARCHIVED|DELETED`, `todo set|comment|html <id>`, `addmessage <id> \"text\"`. Also `workflow` (anything repeating or standing: schedules, watches, feeds), `notes` (the note cards on the project board; \"Notes\"/\"jegyzet\" never means local files), `project`, `agent`, `inbox`, `notify`, `memory sync`, `audit`, `machine size` (only posts an approval card: end your turn). Read `tfa-cli <command> --help` before first use.",
     "installCmd": "npm install -g @todoforai/cli",
     "versionCmd": "tfa-cli --version 2>/dev/null | sed -n 1p",
     "preinstallCloud": true,
@@ -1202,6 +1203,7 @@
     "summary": "Read a web page and extract what you ask for.",
     "platformAuth": true,
     "description": "Read a URL, get only what you ask for (sub-agent extraction, not the raw page; fetched from this machine, no JS): `tfa-webfetch <url> \"what to extract\"`, prompt required. Several in parallel: `tfa-webfetch u1 \"…\" > /tmp/1 & tfa-webfetch u2 \"…\" > /tmp/2 & wait`. Whole page as Markdown, no sub-agent: `tfa-webfetch --markdown <url>`. Raw bytes/PDF: curl; JS-only pages: agent-browser.",
+    "brief": "`tfa-webfetch <url> \"what to extract\"`",
     "versionCmd": "tfa-webfetch --version 2>/dev/null | sed -n 1p",
     "internal": true
   },
@@ -1246,6 +1248,7 @@
     "label": "Devices",
     "summary": "The machines this run can use, live.",
     "description": "`tfa-device` lists the machines this run can use right now: shells, browsers (connect URL + live tabs), phones (`--json`). Run it for a browser's current tabs or when a machine may have joined or left. `tfa-device tools [query]`: this machine's tools by state. `tfa-device connect <key>… --reason \"<why>\"`: sign-in card (installs if missing); a new connection resumes you. Prefer it over a tool's own login or copying credential files; several keys = the user picks (`tfa-device connect zele outlook-api`).",
+    "brief": "`tfa-device` lists the machines, browsers and phones available now; `tfa-device tools [query]`: this machine's tools; `tfa-device connect <key>… --reason \"<why>\"`: sign-in card for the user (installs if missing). Prefer it over a tool's own login; a new connection resumes you.",
     "versionCmd": "tfa-device --version 2>/dev/null | sed -n 1p",
     "internal": true
   },
@@ -1269,6 +1272,7 @@
     "summary": "Wait for a time or an event, then continue the task.",
     "platformAuth": true,
     "description": "Schedule a one-shot wake-up on this todo (max 30d): `tfa-wait '<expr>' \"<message>\"` — expr is a time (`3h`, `2026-12-01T09:00`), a webhook word (fires once), a machine connecting (`online:pc-6`), or a condition (`tfa-wait <word> --watch '<check>' --every 5m \"<msg>\"`, fires once when a new item appears). Long job: `tfa-wait 'bench || 6h' \"Done: exit {{payload.exit}}\"` then `tfa-wait run '<cmd>' --pipe bench --on-exit &` (each stdout line = event; cancelling kills the command). Never pgrep/sleep poll loops. `tfa-wait update <waitId> …` changes one in place. Anything repeating or standing (schedules, watches, feeds) is a workflow (`tfa-cli workflow set`), not a tfa-wait.",
+    "brief": "One-shot wake-up on this todo (max 30d): `tfa-wait '<expr>' \"<message>\"`; expr is a time (`3h`, `2026-12-01T09:00`), a webhook word, a machine connecting (`online:pc-6`) or a `--watch` condition. Long jobs too (`tfa-wait run '<cmd>' --pipe <word> --on-exit &`): never pgrep/sleep poll loops. Anything repeating or standing is a workflow (`tfa-cli workflow set`), not a tfa-wait. `--help` has the forms.",
     "versionCmd": "tfa-wait --version 2>/dev/null | sed -n 1p",
     "installCmd": "npm install -g @todoforai/tfa-wait",
     "preinstallCloud": true,
@@ -1283,6 +1287,7 @@
     "label": "TODOforAI Cloud",
     "summary": "Your TODOforAI cloud files from this computer: attachments, memory and brand page.",
     "description": "ssh host alias: `ssh tfa-cloud 'command'`, `scp`/`rsync` for files. Persistent paths: `/root` (`~`) and `/home`. Cloud filesystem (`todoforai:`) at `~/.todoforai/mnt/todoforai/`: `todos/\"$TODOFORAI_TODO_ID\"` (this todo's attachments; double quotes expand the id locally), `projects/\"$TODOFORAI_PROJECT_ID\"/` (`memory/`, `context/`, `me/memory/`, `me/context/`, `context/brand/business-context.md`, `context/voice/`).",
+    "brief": "ssh host alias: `ssh tfa-cloud 'command'`, `scp`/`rsync` for files; `/root` and `/home` persist. Cloud filesystem (`todoforai:`) at `~/.todoforai/mnt/todoforai/`: `todos/\"$TODOFORAI_TODO_ID\"` (this todo's attachments), `projects/\"$TODOFORAI_PROJECT_ID\"/` (memory, context, brand page, voice).",
     "versionCmd": "sh -c 'ssh -G tfa-cloud 2>/dev/null' | awk '$1==\"hostname\" && $2!=\"tfa-cloud\"{print $2}'",
     "statusCmd": "ssh tfa-cloud hostname 2>/dev/null | tr -d '\\r' | grep -m1 ."
   },
@@ -1323,6 +1328,7 @@
     "label": "File Search",
     "summary": "Find documents, photos and more by describing what you need.",
     "description": "Search files in folders you choose on your machine. Register folders, build a search index, then find relevant documents, images, audio and video with natural-language queries. CLI: tfa-find.",
+    "brief": "Search the user's registered local folders by meaning: documents, images, audio and video (`tfa-find --help`).",
     "versionCmd": "tfa-find --version 2>/dev/null | sed -n 1p",
     "installCmd": "npm install -g @todoforai/tfa-find"
   },
@@ -1334,6 +1340,7 @@
     "summary": "Search everything said in your past TODOs.",
     "platformAuth": true,
     "description": "Read-only search over every past TODO message you can see (address `todo/<todoId>:<messageId>`). `search \"<topic>\"` finds by meaning and words, `grep \"<text>\"` the literal text (`-c` counts); `--todo <id>` narrows, `--exclude <address>` pages past what you already read. `get <address>` = full message, `around <address> --before N --after N` = surrounding dialogue.",
+    "brief": "Read-only search over every past TODO message you can see: `search \"<topic>\"` finds by meaning and words, `grep \"<text>\"` the literal text (`-c` counts); `--todo <id>` narrows. A hit is `todo/<todoId>:<messageId>`: `get <address>` = full message, `around <address>` = surrounding dialogue.",
     "versionCmd": "tfa-memory --version 2>/dev/null | sed -n 1p",
     "preinstallCloud": true,
     "preinstallJarvis": true
@@ -1346,6 +1353,7 @@
     "summary": "Search your TODOforAI files by meaning.",
     "platformAuth": true,
     "description": "Search TODOforAI cloud files (projects' memory/, context/, skills/ and your uploads) by meaning and keywords: `search \"<topic>\"` gives one line per file `uri<TAB>date<TAB>passage`; read a hit with `tfa-cat <uri>`. `--project <id>` narrows, `-n` limits, `status` shows indexing progress. Local files: tfa-find; past chats: tfa-memory.",
+    "brief": "Search TODOforAI cloud files (projects' memory/, context/, skills/ and your uploads) by meaning and keywords: `tfa-files search \"<topic>\"` gives `uri<TAB>date<TAB>passage` per file.",
     "versionCmd": "tfa-files --version 2>/dev/null | sed -n 1p",
     "preinstallCloud": true,
     "preinstallJarvis": true
@@ -1371,6 +1379,7 @@
     "summary": "See and control what is on your TODOforAI screen.",
     "platformAuth": true,
     "description": "The user's live UI from the shell. Every surface holds one ref (a todo id, `<todoId>:<alias>` = a show, or a url). `describe` lists them (`--json`). `open overlay <todoId>` (full page), `open window <ref> [--detached]`, `open panel changes|preview|browser|terminal [--url]` or `open panel show <todoId>:<alias>`, `open card <ref> [--title] [--group <slug>]` (persisted board card every member sees); `close <kind> <id> | all`, `focus window <ref>`, `layout <preset>`. `renderer add|list|get|rm <name>` = project HTML renderers. Exit 2 = no frontend connected.",
+    "brief": "The user's live UI from the shell: `describe` lists what is open; `open overlay|window|panel|card <ref>`, `close`, `focus`, `layout`; `renderer` = project HTML renderers. A ref is a todo id, `<todoId>:<alias>` (a show) or a url. Exit 2 = no frontend connected. `--help` has the forms.",
     "versionCmd": "tfa-surface --version 2>/dev/null | sed -n 1p",
     "internal": true
   },
