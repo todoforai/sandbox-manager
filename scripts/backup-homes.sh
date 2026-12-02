@@ -448,7 +448,7 @@ if [ -d "$L" ]; then
 fi
 # Snapshots start as homes-partial; only a clean run whose restic backup
 # exited 0 (3 = some files unreadable) is promoted to `homes`, the tag restore
-# and the absorb gate use.
+# uses.
 out=$(nice -n 10 ionice -c3 restic backup --json --host sandbox --tag homes-partial --read-concurrency 8 "$MIRROR") && rc=0 || rc=$?
 id=$(jq -r 'select(.message_type=="summary") | .snapshot_id' <<<"$out" 2>/dev/null || true)
 echo "home-backup: restic backup exit $rc, snapshot ${id:-none}"

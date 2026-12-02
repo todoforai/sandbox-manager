@@ -30,12 +30,11 @@ DEPLOY_PATH="/var/www/todoforai/apps/sandbox-manager"
 REPO="git@github.com:todoforai/sandbox-manager.git"
 BRANCH="prod"
 KEEP_RELEASES=5
-# Host-owned compatibility floor (backend/scripts/host/todoforai-compat-gate,
-# installed per the Step 4 cutover runbook). Missing gate = refuse.
-GATE=/usr/local/sbin/todoforai-compat-gate
-# This deploy procedure's level, declared on every ssh call: the host gate
-# refuses procedures below the floor (e.g. a re-run of an old workflow run).
-PROC="COMPAT_PROCEDURE=$(cat "$(dirname "$0")/COMPAT" 2>/dev/null)"
+# A release from before absorb-private ignores the absorbed-into fence: run on
+# absorbed homes it would hand out fresh private disks and shrink moved ones.
+# Every deploy deletes such releases once the new one is healthy, and rollback
+# refuses them.
+absorb_aware() { [ -e "$1/internal/userhome/absorb.go" ]; }
 PORT=8200
 GO_VERSION="1.25.6"   # keep >= go.mod's toolchain
 RESTART_CMD='pm2 delete sandbox-manager 2>/dev/null || true; NODE_ENV=production pm2 start ecosystem.config.js --env production && pm2 save --force'
@@ -45,7 +44,7 @@ RESTART_CMD='pm2 delete sandbox-manager 2>/dev/null || true; NODE_ENV=production
 # clone+build is pointless if the manager would crash on first VM create.
 preflight() {
     log "Checking host prerequisites on $SERVER..."
-    ssh "$SERVER" "$PROC bash -s" <<'EOF'
+    ssh "$SERVER" "bash -s" <<'EOF'
         set -e
         miss=0
         chk() { if eval "$2"; then echo "✅ $1"; else echo "❌ $1 — ${3:-run scripts/spike-kata-fc.sh}"; miss=1; fi; }
@@ -70,8 +69,8 @@ deploy() {
     log "Starting sandbox-manager deployment to $SERVER..."
     RELEASE=$(date +%Y%m%d%H%M%S)
 
-    ssh "$SERVER" "$PROC" GO_VERSION="$GO_VERSION" RELEASE="$RELEASE" BRANCH="$BRANCH" \
-        REPO="$REPO" DEPLOY_PATH="$DEPLOY_PATH" PORT="$PORT" KEEP="$KEEP_RELEASES" GATE="$GATE" \
+    ssh "$SERVER" GO_VERSION="$GO_VERSION" RELEASE="$RELEASE" BRANCH="$BRANCH" \
+        REPO="$REPO" DEPLOY_PATH="$DEPLOY_PATH" PORT="$PORT" KEEP="$KEEP_RELEASES" \
         'bash -s' <<'EOF'
         set -e
         # One deploy or rollback at a time on this host, held from before the
@@ -99,7 +98,6 @@ deploy() {
 
         echo "Creating release $RELEASE..."
         git clone --depth 1 --branch "$BRANCH" "$REPO" "$REL_DIR"
-        "$GATE" check sandbox-manager "$REL_DIR" || { rm -rf -- "$REL_DIR"; exit 1; }
 
         echo "Building sandbox-manager (go build)..."
         cd "$REL_DIR"
@@ -307,9 +305,10 @@ UNIT
         echo "✅ :$PORT served by pid $LPID of $REL_REAL"
         systemctl enable --now home-backup.timer && HB_TIMER=on && echo "✅ home-backup.timer enabled" || { systemctl disable --now home-backup.timer; echo "❌ could not enable home-backup.timer (left disabled)"; exit 1; }
 
-        # Absorb (internal/userhome/compat.go) needs this floor, so no absorbed
-        # home exists before older managers are refused and their releases quarantined.
-        "$GATE" set-floor sandbox-manager "$(cat COMPAT)"
+        # No way back to a fence-unaware manager (see absorb_aware in deploy.sh).
+        for d in "$DEPLOY_PATH"/releases/*/; do
+            [ -e "$d/internal/userhome/absorb.go" ] || { echo "Removing pre-absorb release $(basename "$d")"; rm -rf -- "$d" || { echo "❌ could not remove $d"; exit 1; }; }
+        done
 
         # Non-failing template gate: healthy but empty registry → every create 400s.
         TPL=$(curl -sf "http://127.0.0.1:$PORT/templates" || echo '[]')
@@ -363,14 +362,15 @@ EOF
 rollback() {
     log "Rolling back..."
     [[ ${2:-} =~ ^([0-9]{14})?$ ]] || error "bad release id: ${2:-}"
-    ssh "$SERVER" "$PROC DEPLOY_PATH='$DEPLOY_PATH' TARGET='${2:-}' bash -s" <<EOF
+    ssh "$SERVER" "DEPLOY_PATH='$DEPLOY_PATH' TARGET='${2:-}' bash -s" <<EOF
         $(declare -f rollback_release)
         # One deploy or rollback at a time on this host, held from before the
         # release switch until the timer decision (released at exit).
         exec 7>>/run/sandbox-manager-release.lock || { echo "❌ cannot open /run/sandbox-manager-release.lock"; exit 1; }
         flock -w 600 7 || { echo "❌ another deploy/rollback holds /run/sandbox-manager-release.lock"; exit 1; }
         pm2() { command pm2 "\$@" 7>&-; }   # the pm2 daemon must not inherit the lock
-        # Runs only once the target passed the compat gate (a refused rollback
+        $(declare -f absorb_aware)
+        # Runs only once the target passed absorb_aware (a refused rollback
         # leaves backups on).
         drain_backups() {
             # The backup script needs the lock-aware manager; after a rollback the
@@ -399,7 +399,7 @@ rollback() {
             fi
             echo "⚠️  home-backup.timer is OFF after rollback (re-enable by hand once a lock-aware manager runs)"
         }
-        rollback_release "$DEPLOY_PATH" "$RESTART_CMD" "\${TARGET}" "$GATE check sandbox-manager" drain_backups
+        rollback_release "$DEPLOY_PATH" "$RESTART_CMD" "\${TARGET}" absorb_aware drain_backups
         for i in \$(seq 1 30); do
             curl -sf http://127.0.0.1:$PORT/health >/dev/null 2>&1 && { echo "✅ healthy"; exit 0; }
             sleep 1
@@ -411,7 +411,7 @@ EOF
 
 setup() {
     log "Scaffolding $SERVER..."
-    ssh "$SERVER" "$PROC DEPLOY_PATH='$DEPLOY_PATH' bash -s" <<'EOF'
+    ssh "$SERVER" "DEPLOY_PATH='$DEPLOY_PATH' bash -s" <<'EOF'
         set -e
         mkdir -p "$DEPLOY_PATH/releases" "$DEPLOY_PATH/shared" /var/log/todoforai
         if ! command -v pm2 >/dev/null 2>&1; then

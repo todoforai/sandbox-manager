@@ -7,18 +7,8 @@ import (
 	"testing"
 )
 
-func withCompatFloor(t *testing.T, floor string) {
-	t.Helper()
-	dir := t.TempDir()
-	t.Setenv("COMPAT_DIR", dir)
-	if floor != "" {
-		put(t, filepath.Join(dir, "sandbox-manager.min"), floor)
-	}
-}
-
 // A partial restore brings back the team disk and its floor but not the fence.
 func TestOrphanFloorWithoutFenceFailsClosed(t *testing.T) {
-	withCompatFloor(t, "1\n")
 	s := absorbStore(t)
 	put(t, filepath.Join(s.root, "u", "home.img"), "personal")
 	put(t, filepath.Join(s.root, "u", "orgs", "o", "home.img"), "team")
@@ -66,25 +56,6 @@ func TestAbsorbRefusesSymlinkedSlotDirs(t *testing.T) {
 	}
 	if read(t, filepath.Join(victim, "home.img")) != "victim" || !exists(filepath.Join(s.root, "u", "home.img")) {
 		t.Fatal("layout changed")
-	}
-}
-
-func TestAbsorbedSlotBootNeedsCompatFloor(t *testing.T) {
-	withCompatFloor(t, "")
-	s := absorbStore(t)
-	put(t, filepath.Join(s.root, "u", "home.img"), "personal")
-	if _, err := s.AbsorbPrivate("u", "o"); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.ValidateCreate("u", "o", false); !errors.Is(err, ErrCompatFloor) {
-		t.Fatalf("absorbed team boot without floor: %v", err)
-	}
-	if err := s.ValidateCreate("u", "other", false); err != nil {
-		t.Fatalf("unrelated team: %v", err)
-	}
-	withCompatFloor(t, "1\n")
-	if err := s.ValidateCreate("u", "o", false); err != nil {
-		t.Fatalf("with floor: %v", err)
 	}
 }
 

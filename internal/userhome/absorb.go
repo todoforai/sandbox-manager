@@ -72,11 +72,6 @@ func (s *Store) ValidateCreate(userID, orgID string, absorb bool) error {
 	if orgID != "" && orgID == state.org && state.private != nil && !absorb {
 		return fmt.Errorf("%w: absorb into %s unfinished, retry with absorb_private", ErrInUse, orgID)
 	}
-	// A disk that was absorbed must not boot under a host that still allows a
-	// rollback to a fence-unaware manager.
-	if state.org != "" && state.phase != "deleted" && (orgID == "" || orgID == state.org) {
-		return CheckCompatFloor()
-	}
 	return nil
 }
 
