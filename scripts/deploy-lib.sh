@@ -28,7 +28,7 @@ check_prod_status() {
 # List releases on $SERVER, marking the current one with *.
 # Usage: list_releases <deploy_path>
 list_releases() {
-    ssh "$SERVER" "$PROC" DEPLOY="$1" 'bash -s' <<'EOF'
+    ssh "$SERVER" DEPLOY="$1" 'bash -s' <<'EOF'
         cd "$DEPLOY/releases" || exit 0
         CUR=$(readlink "$DEPLOY/current" | xargs basename 2>/dev/null || echo "")
         for d in $(ls -t); do
@@ -42,13 +42,13 @@ EOF
 # Show pm2 status for this app + release dir + current symlink.
 # Usage: pm2_status <pm2_name_or_glob> <deploy_path>
 pm2_status() {
-    ssh "$SERVER" "$PROC pm2 status '$1' 2>/dev/null || pm2 status; echo; ls -la $2/releases/ 2>/dev/null; echo 'Current:'; readlink $2/current 2>/dev/null || echo 'none'"
+    ssh "$SERVER" "pm2 status '$1' 2>/dev/null || pm2 status; echo; ls -la $2/releases/ 2>/dev/null; echo 'Current:'; readlink $2/current 2>/dev/null || echo 'none'"
 }
 
 # Tail pm2 logs for this app.
 # Usage: pm2_app_logs <pm2_name_or_glob> [lines]
 pm2_app_logs() {
-    ssh "$SERVER" "$PROC pm2 logs '$1' --lines ${2:-100} --nostream"
+    ssh "$SERVER" "pm2 logs '$1' --lines ${2:-100} --nostream"
 }
 
 # Roll back a Capistrano-style release. Runs entirely on the remote server.
@@ -56,12 +56,9 @@ pm2_app_logs() {
 # symlink, then runs the supplied restart command.
 #
 # Inject into an SSH heredoc via $(declare -f rollback_release):
-#   rollback_release <deploy_path> <restart_cmd> [target] [check_cmd]
-# check_cmd <release_dir> must succeed before `current` moves.
+#   rollback_release <deploy_path> <restart_cmd> [target]
 rollback_release() {
-    # check_cmd <release dir> vets the resolved target; pre_switch_cmd runs
-    # only after it passed, right before the switch.
-    local deploy_path="$1" restart_cmd="$2" target="${3:-}" check_cmd="${4:-}" pre_switch_cmd="${5:-}"
+    local deploy_path="$1" restart_cmd="$2" target="${3:-}"
     cd "$deploy_path/releases" || { echo "no releases dir"; exit 1; }
 
     local CURRENT PREVIOUS
@@ -76,11 +73,9 @@ rollback_release() {
 
     echo "Current: $CURRENT"
     echo "Rolling back to: $PREVIOUS"
-    [ -z "$check_cmd" ] || $check_cmd "$deploy_path/releases/$PREVIOUS" || exit 1
-    [ -z "$pre_switch_cmd" ] || $pre_switch_cmd || exit 1
-    ln -sfn "$deploy_path/releases/$PREVIOUS" "$deploy_path/current" || exit 1
+    ln -sfn "$deploy_path/releases/$PREVIOUS" "$deploy_path/current"
 
-    cd "$deploy_path/current" || exit 1
-    eval "$restart_cmd" || { echo "❌ restart failed"; exit 1; }
+    cd "$deploy_path/current"
+    eval "$restart_cmd"
     echo "Rolled back to $PREVIOUS"
 }

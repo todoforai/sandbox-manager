@@ -35,15 +35,7 @@
 # Mirror paths: homes/<userId>/home.img (private VM),
 # homes/<userId>/orgs/<orgId>/home.img (team VM),
 # homes/<userId>/orgs/<orgId>/home.img.archived-<ts> (archived team disk).
-# Absorb metadata is under $MIRROR/meta: restore the verified post-absorb
-# fence and floor with the image, then follow docs/vm-fence-repair.md. Old
-# image paths remain in the mirror; do not restore a moved Private path.
-# The mirror keeps every old image (a deleted user's too), so a path being in
-# a snapshot proves nothing. Restore a private path only when that snapshot's
-# manifest.tsv lists it as `private` (live and captured in that run), and the
-# snapshot has neither meta/<userId>/absorbed-into nor
-# meta/<userId>/absorb-transitional. Then:
-#   restic restore <snapshot> --include <MIRROR>/homes/<userId>/home.img --target /tmp/r
+# Restore one: restic restore latest --tag homes --include <MIRROR>/homes/<userId>/home.img --target /tmp/r
 #
 # A VM is recorded in $REC (atomically, before freezing) and thawed on every
 # exit path; after SIGKILL the unit's ExecStopPost runs `--recover`. The record
@@ -206,127 +198,10 @@ freeze() {
 }
 ms() { echo $(( $(date +%s%N) / 1000000 )); }
 
-# Restore of an absorbed disk needs its private fence and shrink floor from
-# the same snapshot. Stage metadata on both sides of the image pass; never
-# promote if the marker set or content changed, or a copied inode disagrees.
-capture_meta() {
-    local dest=$1 r before after
-    mkdir -p -- "$dest" || return 1
-    find -H "$HOMES" -mindepth 2 -maxdepth 4         \( -name absorbed-into -o -name absorbed-private-mib \) -printf '%P\0' > "$dest.paths" || return 1
-    : > "$dest.sigs" || return 1
-    while IFS= read -r -d '' r; do
-        [[ $r == '~'* ]] && continue
-        [[ $r =~ ^[A-Za-z0-9_.-]{1,128}/absorbed-into$ || $r =~ ^[A-Za-z0-9_.-]{1,128}/orgs/[A-Za-z0-9_.-]{1,128}/absorbed-private-mib$ ]] || continue
-        [[ -f $HOMES/$r && ! -L $HOMES/$r ]] || return 1
-        before=$(sig "$HOMES/$r") && mkdir -p -- "$dest/${r%/*}" &&
-            cp --preserve=timestamps -- "$HOMES/$r" "$dest/$r" && after=$(sig "$HOMES/$r") &&
-            [[ $before == "$after" ]] && printf '%s\t%s\n' "$r" "$before" >> "$dest.sigs" || return 1
-    done < "$dest.paths"
-    LC_ALL=C sort -o "$dest.sigs" -- "$dest.sigs"
-}
-meta_unchanged() {
-    cmp -s -- "$1.sigs" "$2.sigs" && diff -qr -- "$1" "$2" >/dev/null
-}
-mark_transitional() {
-    local fence=$1 uid=$2 org=$3 phase=$4 stamp epoch age
-    stamp=$(stat -c %Y -- "$fence") && epoch=$(date +%s) || return 1
-    age=$((epoch - stamp)); if (( age < 0 )); then age=0; fi
-    printf 'org=%s state=%s\n' "$org" "$phase" > "${fence%/*}/absorb-transitional" || return 1
-    printf 'home-backup: WARN absorb transitional uid=%s org=%s state=%s age_seconds=%s\n' "$uid" "$org" "$phase" "$age" >&2
-}
-validate_meta_fence() {
-    local meta=$1 fence=$2 u org id team private ino bytes floor value phase=
-    u=${fence%/*}; u=${u##*/}
-    value=$(cat -- "$fence") || return 1
-    [[ $value =~ ^([A-Za-z0-9_.-]{1,128})[[:blank:]](0|[1-9][0-9]{0,19}|deleting|deleted)$ ]] || return 1
-    org=${BASH_REMATCH[1]} id=${BASH_REMATCH[2]}
-    [[ $org != . && $org != .. ]] || return 1
-    team=$u/orgs/$org private=$u/home.img
-    floor=
-    if [[ -f $meta/$team/absorbed-private-mib ]]; then
-        floor=$(cat -- "$meta/$team/absorbed-private-mib") || return 1
-        [[ $floor =~ ^[1-9][0-9]{0,12}$ ]] || return 1
-    fi
-    if [[ $id == 0 || $id == deleted ]]; then
-        [[ -z ${live[$private]:-} && ! -e $HOMES/$private && ! -L $HOMES/$private && -z $floor ]] || return 1
-        return 0
-    elif [[ $id == deleting ]]; then
-        [[ -z ${live[$private]:-} && ! -e $HOMES/$private && ! -L $HOMES/$private ]] || return 1
-        phase=deleting
-    elif [[ -n ${live[$private]:-} ]]; then
-        # A pending fence pins the still-unmoved Personal inode. The
-        # target may still be in place or already archived; floor is optional.
-        read -r _ ino bytes _ <<<"${now[$private]:-}"
-        [[ $ino == "$id" && $bytes =~ ^[1-9][0-9]{0,17}$ ]] || return 1
-        if [[ -n ${live[$team/home.img]:-} ]]; then
-            read -r _ ino _ <<<"${now[$team/home.img]:-}"
-            [[ -n $ino && $ino != "$id" ]] || return 1
-        fi
-        phase=pending
-    else
-        [[ ! -e $HOMES/$private && ! -L $HOMES/$private && -n ${live[$team/home.img]:-} ]] || return 1
-        read -r _ ino bytes _ <<<"${now[$team/home.img]:-}"
-        [[ $ino == "$id" && $bytes =~ ^[1-9][0-9]{0,17}$ && -n $floor ]] &&
-            (( floor <= (bytes - 1) / 1048576 + 1 )) || return 1
-    fi
-    if [[ -n $phase ]]; then mark_transitional "$fence" "$u" "$org" "$phase" || return 1; fi
-    matched[$team]=1
-}
-# Run with dotglob in a subshell: valid user and org IDs may start with a dot.
-meta_matches_images() (
-    shopt -s dotglob
-    local meta=$1 fence team floor bad=0
-    local -A matched=()
-    for fence in "$meta"/*/absorbed-into; do
-        [ -f "$fence" ] || continue
-        validate_meta_fence "$meta" "$fence" || bad=1
-    done
-    for floor in "$meta"/*/orgs/*/absorbed-private-mib; do
-        [ -f "$floor" ] || continue
-        team=${floor#"$meta"/}; team=${team%/*}
-        [[ -n ${matched[$team]:-} ]] || return 1
-    done
-    return "$bad"
-)
-publish_meta() {
-    local previous=
-    # Keep the old generation outside the auto-cleared staging tree. If
-    # publication or rollback fails, never unlink the previous good tree.
-    if [[ -e $MIRROR/meta || -L $MIRROR/meta ]]; then
-        previous=$(mktemp -d -- "$MIRROR.meta-prev.XXXXXXXX") || return 1
-        mv --no-copy -T -- "$MIRROR/meta" "$previous/meta" || return 1
-    fi
-    if ! { { [[ -z $previous ]] || sync -- "$previous" "$MIRROR"; } && sync -- "$STAGE/meta" && mv --no-copy -T -- "$STAGE/meta" "$MIRROR/meta" && sync -- "$MIRROR"; }; then
-        if [[ -n $previous ]]; then
-            if [[ ! -e $MIRROR/meta && ! -L $MIRROR/meta ]]; then
-                mv --no-copy -T -- "$previous/meta" "$MIRROR/meta" || true
-                sync -- "$MIRROR" || true
-            fi
-            echo "home-backup: previous absorb metadata retained in $MIRROR/meta or $previous/meta" >&2
-        fi
-        return 1
-    fi
-    if [[ -n $previous ]] && ! rm -rf -- "$previous"; then
-        echo "home-backup: WARN could not clean up previous absorb metadata at $previous" >&2
-    fi
-}
-reconcile_meta() {
-    if [[ -z $meta_before ]] || ! capture_meta "$STAGE/meta" ||
-        ! meta_unchanged "$STAGE/meta-before" "$STAGE/meta" || ! meta_matches_images "$STAGE/meta"; then
-        echo "home-backup: absorb metadata changed or does not match copied images; kept previous metadata" >&2
-        return 1
-    fi
-    publish_meta || { echo "home-backup: publishing absorb metadata failed" >&2; return 1; }
-}
-meta_before=ok
-capture_meta "$STAGE/meta-before" || meta_before=
-
 declare -A prev=() now=() seen=()
 [ -r "$STATE/sigs" ] && while IFS=$'\t' read -r s r; do [ -n "$r" ] && prev[$r]=$s; done < "$STATE/sigs"
 
 copied=0 failed=0 unfrozen=0
-declare -A captured=()   # copied or verified unchanged in this run: "<dev> <ino> <birth>"
-ident() { local i; i=$(stat -c '%d %i %w' -- "$1") && [[ $i != *' -' ]] && printf '%s\n' "$i"; }   # birth ns: an inode reused after unlink differs
 reject() { unfrozen=$((unfrozen+1)); rm -f "$TMP"; [ -n "${prev[$r]:-}" ] && [ -e "$dst" ] && now[$r]=${prev[$r]}
     echo "home-backup: not consistent ($1), $([ -e "$dst" ] && echo kept previous mirror || echo NO mirror copy): $r" >&2; }
 # One image, with fd 8 open on its slot directory. The manager holds flock on
@@ -348,7 +223,7 @@ one() {
         blockdev --flushbufs "$l" || { reject "loop flush failed"; return; }
     fi
     s=$(sig "$img") || { reject "stat failed"; return; }
-    if [ -e "$dst" ] && [ "${prev[$r]:-}" = "$s|$(dsig)" ]; then now[$r]=${prev[$r]}; captured[$r]=$(ident "$img"); return; fi   # unchanged since accepted copy
+    if [ -e "$dst" ] && [ "${prev[$r]:-}" = "$s|$(dsig)" ]; then now[$r]=${prev[$r]}; return; fi   # unchanged since accepted copy
     mkdir -p "${dst%/*}"
     if [ -n "$c" ]; then
         t0=$(ms)
@@ -377,7 +252,7 @@ one() {
     if [ -z "$ok" ]; then [ ! -e "$TMP" ] || reject "changed, (de)attached or slot replaced during copy"
     # durable before its signature is recorded; rename only (never a copy over
     # the previous mirror file)
-    elif sync -- "$TMP" && mv --no-copy -T -- "$TMP" "$dst" && sync -- "${dst%/*}"; then now[$r]="$pre|$(dsig)"; captured[$r]=$(ident "$img"); copied=$((copied+1))
+    elif sync -- "$TMP" && mv --no-copy -T -- "$TMP" "$dst" && sync -- "${dst%/*}"; then now[$r]="$pre|$(dsig)"; copied=$((copied+1))
     else failed=$((failed+1)); rm -f "$TMP"; echo "home-backup: publishing failed: $r" >&2; fi
     :
 }
@@ -396,30 +271,10 @@ done 3<<<"$list"
 # a path not yet enumerated) is missing from this mirror:
 # fail, and keep every old mirror file so the snapshot still holds the disk.
 list2=$(images) || { echo "home-backup: enumerating $HOMES failed" >&2; exit 1; }
-declare -A live=()
 while IFS= read -r r; do
-    [ -n "$r" ] && live[$r]=1
     [ -n "$r" ] && [ -z "${seen[$r]:-}" ] && { failed=$((failed+1)); echo "home-backup: appeared during run, not mirrored: $r" >&2; }
 done <<<"$list2"
 [ "${#seen[@]}" -gt 0 ] || { failed=$((failed+1)); echo "home-backup: no images under $HOMES" >&2; }
-reconcile_meta || failed=$((failed+1))
-# Positive restore authority for this snapshot: live paths captured this run,
-# with their role, whose live image is still the captured file (dev, inode and
-# birth time: a slot deleted and recreated after its copy is left out and the
-# run is partial). Written in full every run (atomic, synced before restic).
-publish_manifest() {
-    local r role id m=$STAGE/manifest.tsv bad=0
-    { printf '# path\trole (live and captured by run %s)\n' "$(date -u +%FT%TZ)"
-      for r in "${!captured[@]}"; do
-          [ -n "${live[$r]:-}" ] || continue
-          id=$(ident "$HOMES/$r" 2>/dev/null) && [ -n "${captured[$r]}" ] && [ "$id" = "${captured[$r]}" ] ||
-              { echo "home-backup: $r replaced after its copy, not in manifest" >&2; bad=1; continue; }
-          case $r in */orgs/*/home.img.archived-*) role=archived;; */orgs/*/home.img) role=team;; */home.img) role=private;; *) continue;; esac
-          printf '%s\t%s\n' "$r" "$role"
-      done > "$m.unsorted"; } > "$m" && LC_ALL=C sort "$m.unsorted" >> "$m" && rm -f -- "$m.unsorted" &&
-        sync -- "$m" && mv --no-copy -T -- "$m" "$MIRROR/manifest.tsv" && sync -- "$MIRROR" && return "$bad"
-}
-publish_manifest || { failed=$((failed+1)); echo "home-backup: publishing manifest.tsv failed" >&2; }
 clean=; [ "$failed" -eq 0 ] && [ "$unfrozen" -eq 0 ] && clean=1
 # Nothing is ever pruned: the mirror entry of a deleted or unseen image stays
 # (removing it is a manual step), so a partial view of $HOMES can't lose data.

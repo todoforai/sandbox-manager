@@ -544,8 +544,8 @@ func (m *Manager) CleanupStopped(ctx context.Context) (int, error) {
 			if err != nil {
 				return cleaned, err
 			}
-			if status.Status != containerd.Stopped && status.Status != containerd.Created {
-				continue // running, paused or unknown: not provably dead
+			if status.Status == containerd.Running {
+				continue
 			}
 		}
 		if err := m.Delete(ctx, container.ID()); err != nil && !errdefs.IsNotFound(err) {
@@ -608,13 +608,10 @@ func (m *Manager) IsLive(ctx context.Context, id string) Liveness {
 	if err != nil {
 		return LiveUnknown
 	}
-	switch st.Status {
-	case containerd.Running:
+	if st.Status == containerd.Running {
 		return LiveYes
-	case containerd.Stopped, containerd.Created:
-		return LiveNo
 	}
-	return LiveUnknown // paused (memory, dirty pages included, still exists) or unknown
+	return LiveNo
 }
 
 // Delete tears down a microVM: kill task, delete container + snapshot, then

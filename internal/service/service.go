@@ -26,15 +26,14 @@ import (
 )
 
 var (
-	ErrQuota      = errors.New("user already has an active sandbox")
-	ErrAnonymous  = errors.New("anonymous users cannot create VM sandboxes")
-	ErrNotFound   = errors.New("sandbox not found")
+	ErrQuota     = errors.New("user already has an active sandbox")
+	ErrAnonymous = errors.New("anonymous users cannot create VM sandboxes")
+	ErrNotFound  = errors.New("sandbox not found")
 	ErrForbidden  = errors.New("forbidden")
 	ErrBadRequest = errors.New("bad request")
-	ErrDiskFull   = errors.New("host disk capacity reached")
-	ErrCapacity   = errors.New("host VM capacity reached")
-	ErrSSH        = errors.New("cloud SSH unavailable")
-	ErrConflict   = errors.New("conflict")
+	ErrDiskFull  = errors.New("host disk capacity reached")
+	ErrCapacity  = errors.New("host VM capacity reached")
+	ErrSSH       = errors.New("cloud SSH unavailable")
 )
 
 const enrollTTLSec = 300
@@ -57,20 +56,6 @@ type Service struct {
 	pendingCreates   int             // admitted creates whose VM hasn't finished booting
 	pendingMiB       uint64          // their memory, at real size
 	capacityRejected atomic.Uint64
-	userLocks        sync.Map // user id -> chan struct{} (cap 1): Create, AbsorbPrivate, Delete*Data
-}
-
-// lockUser serializes one user's disk-touching operations (create, absorb,
-// data deletion) across all their slots. Waits until ctx ends.
-func (s *Service) lockUser(ctx context.Context, userID string) (unlock func(), err error) {
-	v, _ := s.userLocks.LoadOrStore(userID, make(chan struct{}, 1))
-	ch := v.(chan struct{})
-	select {
-	case ch <- struct{}{}:
-		return func() { <-ch }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 }
 
 // vmManager keeps lifecycle recovery testable without a live containerd host.
@@ -91,10 +76,7 @@ func New(cfg *config.Config, st *store.Store, mgr *vm.Manager, homes *userhome.S
 // Create enforces per-slot quota (one active sandbox per (user, org) pair) and anonymity, mints an
 // enrollment token, ensures the user's home.img, boots the microVM, and
 // records it. The whole flow is linear because containerd owns recovery.
-//
-// absorbPrivate (admin, team slot only) verifies the private disk was already
-// absorbed. Only the absorb endpoint may move it, so the caller can reconcile records before boot.
-func (s *Service) Create(ctx context.Context, id store.Identity, template, size, orgID string, res vm.Resources, absorbPrivate bool) (*store.Sandbox, error) {
+func (s *Service) Create(ctx context.Context, id store.Identity, template, size, orgID string, res vm.Resources) (*store.Sandbox, error) {
 	if id.IsAnonymous {
 		return nil, ErrAnonymous
 	}
@@ -103,20 +85,6 @@ func (s *Service) Create(ctx context.Context, id store.Identity, template, size,
 	}
 	if orgID != "" && !userhome.ValidID(orgID) {
 		return nil, fmt.Errorf("%w: invalid org_id", ErrBadRequest)
-	}
-	if absorbPrivate && (orgID == "" || !id.IsAdmin()) {
-		return nil, fmt.Errorf("%w: absorb_private needs admin and org_id", ErrBadRequest)
-	}
-	unlock, err := s.lockUser(ctx, id.UserID)
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	// Once the private slot is absorbed (fenced, even without a disk), a
-	// private VM would start a fresh disk that a later absorb can't take.
-	// An unfinished absorb must not boot either slot on a half-moved disk.
-	if err := s.homes.ValidateCreate(id.UserID, orgID, absorbPrivate); err != nil {
-		return nil, homeError(err)
 	}
 	// Refuse new VMs once the data filesystem is ≥90% full, so provisioning
 	// stops before the host fills (a full disk corrupts in-flight home.img
@@ -151,11 +119,6 @@ func (s *Service) Create(ctx context.Context, id store.Identity, template, size,
 	defer cancel()
 	cleanupCtx := func() (context.Context, context.CancelFunc) {
 		return context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	}
-	if absorbPrivate {
-		if _, err := s.absorbPrivateLocked(ctx, id.UserID, orgID, false); err != nil {
-			return nil, err
-		}
 	}
 	if size == "" {
 		size = "medium"
@@ -225,26 +188,18 @@ func (s *Service) Create(ctx context.Context, id store.Identity, template, size,
 		return nil, fmt.Errorf("lock home disk: %w", err)
 	}
 	defer unlockHome()
-	if err := s.homes.ValidateCreate(id.UserID, orgID, absorbPrivate); err != nil {
-		failCreate(err)
-		return nil, homeError(err)
-	}
 
 	// An explicit smaller disk is a request to shrink back: done only when the
 	// files fit, otherwise the disk stays and the record reports its real size.
 	if res.DiskMiB > 0 {
 		if err := s.homes.ShrinkDiskFor(id.UserID, orgID, max(diskSizeMiBForTier(size), res.DiskMiB)); err != nil {
-			if errors.Is(err, userhome.ErrInUse) {
-				failCreate(err)
-				return nil, homeError(err)
-			}
 			log.Printf("create %s: shrink home disk: %v", sid, err)
 		}
 	}
 	homeImg, err := s.homes.EnsureDiskFor(id.UserID, orgID, max(diskSizeMiBForTier(size), res.DiskMiB))
 	if err != nil {
 		failCreate(err)
-		return nil, homeError(err)
+		return nil, fmt.Errorf("ensure home disk: %w", err)
 	}
 	sb.DiskMiB = s.homes.DiskMiBFor(id.UserID, orgID)
 	// NOTE: the token has a short TTL (enrollTTLSec) and is minted before
@@ -354,142 +309,12 @@ func (s *Service) Exec(ctx context.Context, id store.Identity, sandboxID string,
 	return s.vm.Exec(ctx, sandboxID, argv)
 }
 
-// AbsorbPrivate moves the user's private disk into their (userID, orgID) team
-// slot: stops every VM of both slots first, archives an existing team disk,
-// then moves the private image (userhome.AbsorbPrivate). Admin only,
-// idempotent: with no private image left it is a no-op that stops nothing.
-// Fails closed if a VM can't be stopped or a disk is still attached.
-func (s *Service) AbsorbPrivate(ctx context.Context, id store.Identity, userID, orgID string) (userhome.Absorbed, error) {
-	if !id.IsAdmin() {
-		return userhome.Absorbed{}, ErrForbidden
-	}
-	if !userhome.ValidID(userID) || !userhome.ValidID(orgID) {
-		return userhome.Absorbed{}, fmt.Errorf("%w: invalid user_id or org_id", ErrBadRequest)
-	}
-	unlock, err := s.lockUser(ctx, userID)
-	if err != nil {
-		return userhome.Absorbed{}, err
-	}
-	defer unlock()
-	return s.absorbPrivateLocked(ctx, userID, orgID, true)
-}
-
-func (s *Service) absorbPrivateLocked(ctx context.Context, userID, orgID string, allowMove bool) (userhome.Absorbed, error) {
-	// Already-fenced slots don't mutate disk state and need not wait for a deploy.
-	// An earlier result still needs the host floor: it may be read as proof
-	// that the team slot can boot on absorbed data.
-	if res, err := s.homes.ExistingAbsorb(userID, orgID); err != nil || res.Outcome != "" {
-		if err == nil {
-			err = userhome.CheckCompatFloor()
-		}
-		if err != nil {
-			return userhome.Absorbed{}, homeError(err)
-		}
-		return res, nil
-	}
-	lockCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	var res userhome.Absorbed
-	err := userhome.WithActivationLock(lockCtx, func() error {
-		unlock, err := s.homes.LockAbsorbSlots(lockCtx, userID, orgID)
-		if err != nil {
-			return fmt.Errorf("%w: lock absorb slots: %v", userhome.ErrInUse, err)
-		}
-		defer unlock()
-		if err := lockCtx.Err(); err != nil {
-			return err
-		}
-		move, err := s.homes.NeedsMove(userID, orgID)
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if move {
-			if !allowMove {
-				return fmt.Errorf("%w: absorb and reconcile device records before creating the team VM", ErrConflict)
-			}
-			// Once teardown starts, a disconnected client must not strand stopped
-			// VMs on the old disks. Bound teardown independently, then run the
-			// synchronous, journaled disk move regardless of request cancellation.
-			stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-			defer stopCancel()
-			if err := s.stopSlots(stopCtx, userID, "", orgID); err != nil {
-				return err
-			}
-		}
-		res, err = s.homes.AbsorbPrivate(userID, orgID)
-		return err
-	})
-	return res, homeError(err)
-}
-
-// stopSlots deletes every active sandbox of the given slots and verifies the
-// slots are free afterwards.
-func (s *Service) stopSlots(ctx context.Context, userID string, orgIDs ...string) error {
-	all, err := s.store.ListByUserScan(ctx, userID)
-	if err != nil {
-		return err
-	}
-	admin := store.Identity{Role: "admin"}
-	for _, org := range orgIDs {
-		for _, sb := range all {
-			// An error record can still hold the slot with a live VM: flush it
-			// here rather than let reconcileUserSlot kill it unflushed.
-			if sb.OrgID == org && (sb.IsActive() || sb.State == store.StateError) {
-				if err := s.flushGuest(ctx, sb.ID); err != nil {
-					return err
-				}
-				if err := s.Delete(ctx, admin, sb.ID); err != nil && !errors.Is(err, ErrNotFound) {
-					return fmt.Errorf("%w: stop %s: %v", ErrConflict, sb.ID, err)
-				}
-			}
-		}
-		s.reconcileUserSlot(ctx, userID, org)
-		if holder, err := s.store.UserSlot(ctx, userID, org); err != nil || holder != "" {
-			return fmt.Errorf("%w: slot %s still held by %q (err=%v)", ErrConflict, store.SlotKey(userID, org), holder, err)
-		}
-	}
-	return nil
-}
-
-// flushGuest syncs the guest's page cache to its disks before the VM is
-// killed. Writes after the sync are lost as with any kill; ext4's journal keeps
-// the filesystem consistent. (A freeze would flush no more, and a crash could
-// leave the VM frozen.) Only a definitively gone VM skips it.
-func (s *Service) flushGuest(ctx context.Context, id string) error {
-	switch s.vm.IsLive(ctx, id) {
-	case vm.LiveNo:
-		return nil
-	case vm.LiveYes:
-		syncCtx, cancel := context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		// sync(2) flushes every filesystem but reports no writeback error;
-		// syncfs on the home filesystem does.
-		out, code, err := s.vm.Exec(syncCtx, id, []string{"sh", "-c", "sync && sync -f /root"})
-		if err == nil && code == 0 {
-			return nil
-		}
-		return fmt.Errorf("%w: sync guest %s (exit %d, err=%v): %s", ErrConflict, id, code, err, strings.TrimSpace(string(out)))
-	}
-	return fmt.Errorf("%w: cannot tell whether %s is running; not killing it unflushed", ErrConflict, id)
-}
-
 // DeleteUserData permanently removes every sandbox and the persistent home.img
 // for one user. The API exposes this only behind the admin role gate.
 func (s *Service) DeleteUserData(ctx context.Context, id store.Identity, userID string) error {
 	if !id.IsAdmin() {
 		return ErrForbidden
 	}
-	if !userhome.ValidID(userID) {
-		return fmt.Errorf("%w: invalid user_id", ErrBadRequest)
-	}
-	unlock, err := s.lockUser(ctx, userID)
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	all, err := s.store.ListByUserScan(ctx, userID)
 	if err != nil {
 		return err
@@ -502,12 +327,12 @@ func (s *Service) DeleteUserData(ctx context.Context, id store.Identity, userID 
 	// A create that raced the scan above: refuse before dropping its
 	// reservation (homes.Delete re-checks under the lock).
 	if err := s.homes.InUse(userID, ""); err != nil {
-		return homeError(err)
+		return err
 	}
 	if err := s.store.PurgeUserIndexes(ctx, userID); err != nil {
 		return err
 	}
-	return homeError(s.homes.Delete(userID))
+	return s.homes.Delete(userID)
 }
 
 // DeleteOrgData tears down any sandbox for (userID, orgID), clears its slot,
@@ -520,11 +345,6 @@ func (s *Service) DeleteOrgData(ctx context.Context, id store.Identity, userID, 
 	if !userhome.ValidID(userID) || !userhome.ValidID(orgID) {
 		return fmt.Errorf("%w: invalid user_id or org_id", ErrBadRequest)
 	}
-	unlock, err := s.lockUser(ctx, userID)
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	all, err := s.store.ListByUserScan(ctx, userID)
 	if err != nil {
 		return err
@@ -538,19 +358,12 @@ func (s *Service) DeleteOrgData(ctx context.Context, id store.Identity, userID, 
 		}
 	}
 	if err := s.homes.InUse(userID, orgID); err != nil {
-		return homeError(err)
+		return err
 	}
 	if err := s.store.PurgeOrgSlot(ctx, userID, orgID); err != nil {
 		return err
 	}
-	return homeError(s.homes.DeleteOrg(userID, orgID))
-}
-
-func homeError(err error) error {
-	if errors.Is(err, userhome.ErrInUse) {
-		return fmt.Errorf("%w: %v", ErrConflict, err)
-	}
-	return err
+	return s.homes.DeleteOrg(userID, orgID)
 }
 
 func (s *Service) Delete(ctx context.Context, id store.Identity, sandboxID string) error {
