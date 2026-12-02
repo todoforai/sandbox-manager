@@ -257,14 +257,14 @@
     "pkg": "@todoforai/suno-api",
     "installer": "npm",
     "label": "Suno",
-    "summary": "Generate music and songs from a prompt.",
+    "summary": "Manual Suno music making with your own sunoapi.org key.",
     "versionCmd": "suno-api --version 2>/dev/null | sed -n 1p",
     "statusCmd": "test -f ~/.config/todoforai/suno.json -o -n \"$SUNO_API_KEY\" && echo authenticated",
     "loginCmd": "suno-api auth <api_key>",
     "credentialPaths": [
       "~/.config/todoforai/suno.json"
     ],
-    "description": "AI music generation, custom lyrics, multiple genres."
+    "description": "Manual Suno CLI on the user's own sunoapi.org key. Default to tfa-music."
   },
   "tfa-music": {
     "category": "creative",
