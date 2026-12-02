@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/todoforai/sandbox-manager/internal/config"
@@ -315,6 +316,11 @@ func absorbService(t *testing.T) (*Service, *recoveryVM, string) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	compat := t.TempDir()
+	t.Setenv("COMPAT_DIR", compat)
+	if err := os.WriteFile(filepath.Join(compat, "sandbox-manager.min"), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	s, _, mgr := recoveryService(t)
 	root := t.TempDir()
 	s.homes = userhome.New(root)
@@ -489,6 +495,22 @@ func TestOrphanAttachmentBlocksCreateAndDataDeletesWithoutRedisHolder(t *testing
 	}
 }
 
+func TestAbsorbWithoutCompatibilityFloorDoesNotStopVMs(t *testing.T) {
+	s, mgr, root := absorbService(t)
+	t.Setenv("COMPAT_DIR", t.TempDir())
+	runningSandbox(t, s, "team", "o")
+	mgr.live = vm.LiveYes
+	if _, err := s.AbsorbPrivate(context.Background(), store.Identity{Role: "admin"}, "u", "o"); !errors.Is(err, userhome.ErrCompatFloor) {
+		t.Fatalf("want compatibility floor error, got %v", err)
+	}
+	if len(mgr.deleted) != 0 {
+		t.Fatalf("stopped VMs: %v", mgr.deleted)
+	}
+	if _, err := os.Stat(filepath.Join(root, "u", "absorbed-into")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("private fence changed: %v", err)
+	}
+}
+
 func TestCreateCannotMoveDiskBeforeBackendDeviceMigration(t *testing.T) {
 	s, mgr, root := absorbService(t)
 	s.cfg = &config.Config{UserHomesDir: root, MaxVMs: 5}
@@ -503,5 +525,57 @@ func TestCreateCannotMoveDiskBeforeBackendDeviceMigration(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(root, "u/home.img")); string(b) != "personal" {
 		t.Fatalf("private disk changed: %q", b)
+	}
+}
+
+func TestAbsorbActivationLockOnlyBlocksWrites(t *testing.T) {
+	for _, state := range []string{"moved", "diskless", "unfenced"} {
+		t.Run(state, func(t *testing.T) {
+			s, mgr, root := absorbService(t)
+			admin := store.Identity{Role: "admin", UserID: "u"}
+			if state == "diskless" {
+				if err := os.Remove(filepath.Join(root, "u/home.img")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if state != "unfenced" {
+				if _, err := s.AbsorbPrivate(context.Background(), admin, "u", "o"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runningSandbox(t, s, "team", "o")
+			mgr.live = vm.LiveYes
+			lock, err := os.OpenFile(filepath.Join(os.Getenv("COMPAT_DIR"), "sandbox-manager.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+			defer cancel()
+			res, err := s.AbsorbPrivate(ctx, admin, "u", "o")
+			switch state {
+			case "moved", "diskless":
+				want := userhome.PreviouslyMoved
+				if state == "diskless" {
+					want = userhome.NoPrivateImage
+				}
+				if err != nil || res.Outcome != want || ctx.Err() != nil {
+					t.Fatalf("read-only absorb waited on deploy: %+v, %v", res, err)
+				}
+			case "unfenced":
+				if !errors.Is(err, ErrConflict) || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					t.Fatalf("unfenced absorb must time out: %+v, %v", res, err)
+				}
+				if _, err := os.Stat(filepath.Join(root, "u/absorbed-into")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("private fence changed: %v", err)
+				}
+			}
+			if len(mgr.deleted) != 0 {
+				t.Fatalf("stopped VMs: %v", mgr.deleted)
+			}
+		})
 	}
 }

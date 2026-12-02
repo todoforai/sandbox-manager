@@ -28,7 +28,7 @@ check_prod_status() {
 # List releases on $SERVER, marking the current one with *.
 # Usage: list_releases <deploy_path>
 list_releases() {
-    ssh "$SERVER" DEPLOY="$1" 'bash -s' <<'EOF'
+    ssh "$SERVER" "$PROC" DEPLOY="$1" 'bash -s' <<'EOF'
         cd "$DEPLOY/releases" || exit 0
         CUR=$(readlink "$DEPLOY/current" | xargs basename 2>/dev/null || echo "")
         for d in $(ls -t); do
@@ -42,13 +42,13 @@ EOF
 # Show pm2 status for this app + release dir + current symlink.
 # Usage: pm2_status <pm2_name_or_glob> <deploy_path>
 pm2_status() {
-    ssh "$SERVER" "pm2 status '$1' 2>/dev/null || pm2 status; echo; ls -la $2/releases/ 2>/dev/null; echo 'Current:'; readlink $2/current 2>/dev/null || echo 'none'"
+    ssh "$SERVER" "$PROC pm2 status '$1' 2>/dev/null || pm2 status; echo; ls -la $2/releases/ 2>/dev/null; echo 'Current:'; readlink $2/current 2>/dev/null || echo 'none'"
 }
 
 # Tail pm2 logs for this app.
 # Usage: pm2_app_logs <pm2_name_or_glob> [lines]
 pm2_app_logs() {
-    ssh "$SERVER" "pm2 logs '$1' --lines ${2:-100} --nostream"
+    ssh "$SERVER" "$PROC pm2 logs '$1' --lines ${2:-100} --nostream"
 }
 
 # Roll back a Capistrano-style release. Runs entirely on the remote server.

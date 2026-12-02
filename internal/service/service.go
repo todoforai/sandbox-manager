@@ -375,14 +375,22 @@ func (s *Service) AbsorbPrivate(ctx context.Context, id store.Identity, userID, 
 }
 
 func (s *Service) absorbPrivateLocked(ctx context.Context, userID, orgID string, allowMove bool) (userhome.Absorbed, error) {
-	// Already-fenced slots don't mutate disk state.
+	// Already-fenced slots don't mutate disk state and need not wait for a deploy.
+	// An earlier result still needs the host floor: it may be read as proof
+	// that the team slot can boot on absorbed data.
 	if res, err := s.homes.ExistingAbsorb(userID, orgID); err != nil || res.Outcome != "" {
-		return res, homeError(err)
+		if err == nil {
+			err = userhome.CheckCompatFloor()
+		}
+		if err != nil {
+			return userhome.Absorbed{}, homeError(err)
+		}
+		return res, nil
 	}
 	lockCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var res userhome.Absorbed
-	err := func() error {
+	err := userhome.WithActivationLock(lockCtx, func() error {
 		unlock, err := s.homes.LockAbsorbSlots(lockCtx, userID, orgID)
 		if err != nil {
 			return fmt.Errorf("%w: lock absorb slots: %v", userhome.ErrInUse, err)
@@ -413,7 +421,7 @@ func (s *Service) absorbPrivateLocked(ctx context.Context, userID, orgID string,
 		}
 		res, err = s.homes.AbsorbPrivate(userID, orgID)
 		return err
-	}()
+	})
 	return res, homeError(err)
 }
 

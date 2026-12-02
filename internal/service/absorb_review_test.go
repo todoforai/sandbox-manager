@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/todoforai/sandbox-manager/internal/store"
+	"github.com/todoforai/sandbox-manager/internal/userhome"
 	"github.com/todoforai/sandbox-manager/internal/vm"
 )
 
@@ -52,6 +53,18 @@ func TestAbsorbRefusesWhenFlushUnconfirmed(t *testing.T) {
 			}
 			unmoved(t, root)
 		})
+	}
+}
+
+func TestPreviouslyMovedNeedsCompatFloor(t *testing.T) {
+	s, _, _ := absorbService(t)
+	admin := store.Identity{Role: "admin"}
+	if _, err := s.AbsorbPrivate(context.Background(), admin, "u", "o"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COMPAT_DIR", t.TempDir())
+	if _, err := s.AbsorbPrivate(context.Background(), admin, "u", "o"); !errors.Is(err, userhome.ErrCompatFloor) {
+		t.Fatalf("previously_moved without floor: %v", err)
 	}
 }
 

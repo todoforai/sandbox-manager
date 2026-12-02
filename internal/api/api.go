@@ -8,6 +8,7 @@ import (
 
 	"github.com/todoforai/sandbox-manager/internal/service"
 	"github.com/todoforai/sandbox-manager/internal/store"
+	"github.com/todoforai/sandbox-manager/internal/userhome"
 	"github.com/todoforai/sandbox-manager/internal/vm"
 )
 
@@ -261,7 +262,7 @@ func writeServiceErr(w http.ResponseWriter, err error) {
 		httpErr(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, service.ErrQuota), errors.Is(err, service.ErrAnonymous), errors.Is(err, service.ErrConflict):
 		httpErr(w, http.StatusConflict, err.Error())
-	case errors.Is(err, service.ErrDiskFull), errors.Is(err, service.ErrSSH):
+	case errors.Is(err, service.ErrDiskFull), errors.Is(err, service.ErrSSH), errors.Is(err, userhome.ErrCompatFloor):
 		httpErr(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, service.ErrCapacity):
 		w.Header().Set("Retry-After", "60")
