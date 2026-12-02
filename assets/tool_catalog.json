@@ -1,6 +1,6 @@
 {
   "zele": {
-    "minVersion": "0.10.1",
+    "minVersion": "0.10.2",
     "category": "communication",
     "pkg": "@todoforai/zele",
     "binName": "zele",
