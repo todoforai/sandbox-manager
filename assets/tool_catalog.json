@@ -251,21 +251,6 @@
     ],
     "description": "AI video generation via TODOFORAI backend (Google Flow: Veo 3.1 Lite, Omni 1.2 Flash), billed to TODOforAI credit, failures refunded. `tfa-videogen generate \"<prompt>\" -o out.mp4` waits (usually under 2 min) and saves the mp4. Default veo-lite ($0.40/video, 8 s 720p); omni = $0.12/s 720p or $0.04/s 360p, 3-15 s (seconds past 10 cost double). Always with sound, 16:9 or 9:16 only. `-f img` = start frame (image-to-video); no end frame or reference images. `--no-wait` prints a task id, `tfa-videogen get <id> -o out.mp4` fetches it. `--help` for all flags."
   },
-  "suno-api": {
-    "preinstallCloud": true,
-    "category": "creative",
-    "pkg": "@todoforai/suno-api",
-    "installer": "npm",
-    "label": "Suno",
-    "summary": "Manual Suno music making with your own sunoapi.org key.",
-    "versionCmd": "suno-api --version 2>/dev/null | sed -n 1p",
-    "statusCmd": "test -f ~/.config/todoforai/suno.json -o -n \"$SUNO_API_KEY\" && echo authenticated",
-    "loginCmd": "suno-api auth <api_key>",
-    "credentialPaths": [
-      "~/.config/todoforai/suno.json"
-    ],
-    "description": "Manual Suno CLI on the user's own sunoapi.org key. Default to tfa-music."
-  },
   "tfa-music": {
     "category": "creative",
     "pkg": "tfa-music",
@@ -277,7 +262,7 @@
     "credentialPaths": [
       "~/.config/todoforai/credentials.json"
     ],
-    "description": "Suno music generation via TODOforAI — no Suno key needed, billed to the user's TODOforAI credit (generate $0.12 for 2 songs, refunded if the task fails). `tfa-music generate \"<idea>\" [--instrumental] [--model V6]` or `generate --customMode --lyrics song.txt --style \"…\" --title \"…\"` polls until done and prints the result JSON + audio URLs; `--no-poll` + `details <taskId> [--wait]`; `stems`, `midi`, `lyrics-ts` (word timings), `replace-section`. Audio URLs expire after 14 days — download the mp3s you keep. Prefer this over suno-api unless the user has their own sunoapi.org key."
+    "description": "Suno music generation via TODOforAI — no Suno key needed, billed to the user's TODOforAI credit (generate $0.12 for 2 songs, refunded if the task fails). `tfa-music generate \"<idea>\" [--instrumental] [--model V6]` or `generate --customMode --lyrics song.txt --style \"…\" --title \"…\"` polls until done and prints the result JSON + audio URLs; `--no-poll` + `details <taskId> [--wait]`; `stems`, `midi`, `lyrics-ts` (word timings), `replace-section`. Audio URLs expire after 14 days — download the mp3s you keep."
   },
   "tfa-treg": {
     "internal": true,
