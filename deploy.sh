@@ -30,6 +30,12 @@ DEPLOY_PATH="/var/www/todoforai/apps/sandbox-manager"
 REPO="git@github.com:todoforai/sandbox-manager.git"
 BRANCH="prod"
 KEEP_RELEASES=5
+# Host-owned compatibility floor (backend/scripts/host/todoforai-compat-gate,
+# installed per the Step 4 cutover runbook). Missing gate = refuse.
+GATE=/usr/local/sbin/todoforai-compat-gate
+# This deploy procedure's level, declared on every ssh call: the host gate
+# refuses procedures below the floor (e.g. a re-run of an old workflow run).
+PROC="COMPAT_PROCEDURE=$(cat "$(dirname "$0")/COMPAT" 2>/dev/null)"
 PORT=8200
 GO_VERSION="1.25.6"   # keep >= go.mod's toolchain
 RESTART_CMD='pm2 delete sandbox-manager 2>/dev/null || true; NODE_ENV=production pm2 start ecosystem.config.js --env production && pm2 save --force'
@@ -39,7 +45,7 @@ RESTART_CMD='pm2 delete sandbox-manager 2>/dev/null || true; NODE_ENV=production
 # clone+build is pointless if the manager would crash on first VM create.
 preflight() {
     log "Checking host prerequisites on $SERVER..."
-    ssh "$SERVER" 'bash -s' <<'EOF'
+    ssh "$SERVER" "$PROC bash -s" <<'EOF'
         set -e
         miss=0
         chk() { if eval "$2"; then echo "✅ $1"; else echo "❌ $1 — ${3:-run scripts/spike-kata-fc.sh}"; miss=1; fi; }
@@ -64,8 +70,8 @@ deploy() {
     log "Starting sandbox-manager deployment to $SERVER..."
     RELEASE=$(date +%Y%m%d%H%M%S)
 
-    ssh "$SERVER" GO_VERSION="$GO_VERSION" RELEASE="$RELEASE" BRANCH="$BRANCH" \
-        REPO="$REPO" DEPLOY_PATH="$DEPLOY_PATH" PORT="$PORT" KEEP="$KEEP_RELEASES" \
+    ssh "$SERVER" "$PROC" GO_VERSION="$GO_VERSION" RELEASE="$RELEASE" BRANCH="$BRANCH" \
+        REPO="$REPO" DEPLOY_PATH="$DEPLOY_PATH" PORT="$PORT" KEEP="$KEEP_RELEASES" GATE="$GATE" \
         'bash -s' <<'EOF'
         set -e
         # One deploy or rollback at a time on this host, held from before the
@@ -93,6 +99,7 @@ deploy() {
 
         echo "Creating release $RELEASE..."
         git clone --depth 1 --branch "$BRANCH" "$REPO" "$REL_DIR"
+        "$GATE" check sandbox-manager "$REL_DIR" || { rm -rf -- "$REL_DIR"; exit 1; }
 
         echo "Building sandbox-manager (go build)..."
         cd "$REL_DIR"
@@ -300,6 +307,10 @@ UNIT
         echo "✅ :$PORT served by pid $LPID of $REL_REAL"
         systemctl enable --now home-backup.timer && HB_TIMER=on && echo "✅ home-backup.timer enabled" || { systemctl disable --now home-backup.timer; echo "❌ could not enable home-backup.timer (left disabled)"; exit 1; }
 
+        # Absorb (internal/userhome/compat.go) needs this floor, so no absorbed
+        # home exists before older managers are refused and their releases quarantined.
+        "$GATE" set-floor sandbox-manager "$(cat COMPAT)"
+
         # Non-failing template gate: healthy but empty registry → every create 400s.
         TPL=$(curl -sf "http://127.0.0.1:$PORT/templates" || echo '[]')
         [ "$TPL" = "[]" ] && echo "⚠️  templates registry empty" || echo "✅ templates: $TPL"
@@ -351,39 +362,44 @@ EOF
 
 rollback() {
     log "Rolling back..."
-    ssh "$SERVER" "DEPLOY_PATH='$DEPLOY_PATH' TARGET='${2:-}' bash -s" <<EOF
+    [[ ${2:-} =~ ^([0-9]{14})?$ ]] || error "bad release id: ${2:-}"
+    ssh "$SERVER" "$PROC DEPLOY_PATH='$DEPLOY_PATH' TARGET='${2:-}' bash -s" <<EOF
         $(declare -f rollback_release)
         # One deploy or rollback at a time on this host, held from before the
         # release switch until the timer decision (released at exit).
         exec 7>>/run/sandbox-manager-release.lock || { echo "❌ cannot open /run/sandbox-manager-release.lock"; exit 1; }
         flock -w 600 7 || { echo "❌ another deploy/rollback holds /run/sandbox-manager-release.lock"; exit 1; }
         pm2() { command pm2 "\$@" 7>&-; }   # the pm2 daemon must not inherit the lock
-        # The backup script needs the lock-aware manager; after a rollback the
-        # timer stays off until an operator re-enables it.
-        # Also drain a running backup before the manager switch.
-        if systemctl cat home-backup.timer >/dev/null 2>&1; then
-            systemctl disable --now home-backup.timer || { echo "❌ could not stop home-backup.timer"; exit 1; }
-        fi
-        # Drained = no queued/running job AND inactive|failed: the timer may
-        # already have queued a start (e.g. behind a pending containerd start).
-        # A start job still waiting (no process yet) is cancelled; a running one
-        # is waited for.
-        while :; do
-            HB_JOBS=\$(systemctl list-jobs --no-legend --plain home-backup.service) || { echo "❌ cannot list home-backup.service jobs"; exit 1; }
-            HB_STATE=\$(systemctl show -p ActiveState --value home-backup.service) || { echo "❌ cannot read home-backup.service state"; exit 1; }
-            case \$HB_JOBS:\$HB_STATE in :inactive|:failed) break;; esac
-            HB_QUEUED=\$(awk '\$2 == "home-backup.service" && \$3 == "start" && \$4 == "waiting" {print \$1}' <<<"\$HB_JOBS")
-            case \$HB_QUEUED:\$HB_STATE in ?*:inactive|?*:failed)
-                echo "Cancelling queued home-backup.service start job \$HB_QUEUED"
-                systemctl cancel \$HB_QUEUED || { echo "❌ could not cancel home-backup.service job \$HB_QUEUED"; exit 1; }
-                continue;; esac
-            echo "Waiting for home-backup.service (\$HB_STATE\${HB_JOBS:+; job: \$HB_JOBS}) to finish..."; sleep 30
-        done
-        if [ -e /run/home-backup.frozen ]; then
-            /usr/local/sbin/backup-homes.sh --recover || { echo "❌ a VM may still be frozen (\$(cat /run/home-backup.frozen)): thaw it, then rerun"; exit 1; }
-        fi
-        echo "⚠️  home-backup.timer is OFF after rollback (re-enable by hand once a lock-aware manager runs)"
-        rollback_release "$DEPLOY_PATH" "$RESTART_CMD" "\${TARGET}"
+        # Runs only once the target passed the compat gate (a refused rollback
+        # leaves backups on).
+        drain_backups() {
+            # The backup script needs the lock-aware manager; after a rollback the
+            # timer stays off until an operator re-enables it.
+            # Also drain a running backup before the manager switch.
+            if systemctl cat home-backup.timer >/dev/null 2>&1; then
+                systemctl disable --now home-backup.timer || { echo "❌ could not stop home-backup.timer"; exit 1; }
+            fi
+            # Drained = no queued/running job AND inactive|failed: the timer may
+            # already have queued a start (e.g. behind a pending containerd start).
+            # A start job still waiting (no process yet) is cancelled; a running one
+            # is waited for.
+            while :; do
+                HB_JOBS=\$(systemctl list-jobs --no-legend --plain home-backup.service) || { echo "❌ cannot list home-backup.service jobs"; exit 1; }
+                HB_STATE=\$(systemctl show -p ActiveState --value home-backup.service) || { echo "❌ cannot read home-backup.service state"; exit 1; }
+                case \$HB_JOBS:\$HB_STATE in :inactive|:failed) break;; esac
+                HB_QUEUED=\$(awk '\$2 == "home-backup.service" && \$3 == "start" && \$4 == "waiting" {print \$1}' <<<"\$HB_JOBS")
+                case \$HB_QUEUED:\$HB_STATE in ?*:inactive|?*:failed)
+                    echo "Cancelling queued home-backup.service start job \$HB_QUEUED"
+                    systemctl cancel \$HB_QUEUED || { echo "❌ could not cancel home-backup.service job \$HB_QUEUED"; exit 1; }
+                    continue;; esac
+                echo "Waiting for home-backup.service (\$HB_STATE\${HB_JOBS:+; job: \$HB_JOBS}) to finish..."; sleep 30
+            done
+            if [ -e /run/home-backup.frozen ]; then
+                /usr/local/sbin/backup-homes.sh --recover || { echo "❌ a VM may still be frozen (\$(cat /run/home-backup.frozen)): thaw it, then rerun"; exit 1; }
+            fi
+            echo "⚠️  home-backup.timer is OFF after rollback (re-enable by hand once a lock-aware manager runs)"
+        }
+        rollback_release "$DEPLOY_PATH" "$RESTART_CMD" "\${TARGET}" "$GATE check sandbox-manager" drain_backups
         for i in \$(seq 1 30); do
             curl -sf http://127.0.0.1:$PORT/health >/dev/null 2>&1 && { echo "✅ healthy"; exit 0; }
             sleep 1
@@ -395,7 +411,7 @@ EOF
 
 setup() {
     log "Scaffolding $SERVER..."
-    ssh "$SERVER" "DEPLOY_PATH='$DEPLOY_PATH' bash -s" <<'EOF'
+    ssh "$SERVER" "$PROC DEPLOY_PATH='$DEPLOY_PATH' bash -s" <<'EOF'
         set -e
         mkdir -p "$DEPLOY_PATH/releases" "$DEPLOY_PATH/shared" /var/log/todoforai
         if ! command -v pm2 >/dev/null 2>&1; then

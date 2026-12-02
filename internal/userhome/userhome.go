@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,9 +22,8 @@ import (
 // home.img (ext4) at <root>/<userId>/home.img, attached to their sandbox VM as
 // an extra drive.
 //
-// Simpler than the old Rust version: no eviction machinery. The service layer
-// guarantees one sandbox per user, so there is never a second mounter. The only
-// lock is LockSlot, shared with scripts/backup-homes.sh.
+// The service serializes operations per user. LockSlot also excludes
+// backup-homes.sh while it checks and copies a slot.
 type Store struct {
 	root string
 }
@@ -39,31 +37,72 @@ func (s *Store) Delete(userID string) error {
 	if err != nil {
 		return err
 	}
-	// Exclusive on <root>/<user>: no create of any of the user's slots, and no
-	// backup copy of the private image, is in flight.
+	// Reap this user's tombstones from interrupted deletions. A timestamp
+	// suffix parsed as an integer prevents matching e.g. user "u-other".
+	prefix := "~del-" + userID + "-"
+	entries, err := os.ReadDir(s.root)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		suffix, ok := strings.CutPrefix(entry.Name(), prefix)
+		if !ok {
+			continue
+		}
+		if _, err := strconv.ParseUint(suffix, 10, 64); err != nil {
+			continue
+		}
+		old := filepath.Join(s.root, entry.Name())
+		if err := inUse(old); err != nil {
+			return err
+		}
+		if err := os.RemoveAll(old); err != nil {
+			return err
+		}
+	}
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		return syncDir(s.root)
+	} else if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), deleteLockWait)
 	defer cancel()
-	unlock, err := lockDir(ctx, dir, syscall.LOCK_EX)
+	unlock, err := s.LockSlot(ctx, userID, "")
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	return removeSlot(s.root, dir)
+	if err := inUse(dir); err != nil {
+		return err
+	}
+	// Atomically remove the entire layout from the live namespace before
+	// removing any markers or images. '~' makes the tombstone unbootable.
+	tombstone := filepath.Join(s.root, prefix+strconv.FormatInt(time.Now().UnixNano(), 10))
+	if err := renameNoReplace(dir, tombstone); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(tombstone); err != nil {
+		return err
+	}
+	return syncDir(s.root)
 }
 
 const deleteLockWait = 5 * time.Minute
 
 // removeSlot refuses while any image under dir backs a loop device (a VM
 // still uses it: the caller's teardown raced a create). Otherwise it renames
-// dir to a short top-level <root>/~del-<ns>-<rand> tombstone (one atomic step:
+// dir to a short top-level <root>/~del-<ns> tombstone (one atomic step:
 // scripts/backup-homes.sh never enumerates '~' entries, nor sees a half-deleted
 // slot), then removes it. A tombstone left by a crash is inert.
 func removeSlot(root, dir string) error {
 	if err := inUse(dir); err != nil {
 		return err
 	}
-	tomb := filepath.Join(root, fmt.Sprintf("~del-%d-%d", time.Now().UnixNano(), rand.Uint32()))
-	if err := os.Rename(dir, tomb); err != nil {
+	tomb := filepath.Join(root, fmt.Sprintf("~del-%d", time.Now().UnixNano()))
+	if err := renameNoReplace(dir, tomb); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -83,6 +122,9 @@ func (s *Store) InUse(userID, orgID string) error {
 }
 
 func inUse(dir string) error {
+	if err := checkTreeDetached(dir); err != nil {
+		return err
+	}
 	loop, err := attachedUnder(dir)
 	if err == nil && loop == "" {
 		loop, err = attachedByInode(dir)
@@ -90,7 +132,10 @@ func inUse(dir string) error {
 	if err == nil && loop != "" {
 		err = fmt.Errorf("%s: an image under it is attached to %s (a VM is using it)", dir, loop)
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInUse, err)
+	}
+	return nil
 }
 
 // loopList lists bound loops with their backing file identity (a var for tests).
@@ -215,6 +260,9 @@ func (s *Store) DeleteOrg(userID, orgID string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.realDirs(dir); err != nil {
+		return fmt.Errorf("%w: %v", ErrInUse, err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), deleteLockWait)
 	defer cancel()
 	unlock, err := s.LockSlot(ctx, userID, orgID)
@@ -222,7 +270,40 @@ func (s *Store) DeleteOrg(userID, orgID string) error {
 		return err
 	}
 	defer unlock()
-	return removeSlot(s.root, dir)
+	if err := s.realDirs(dir); err != nil {
+		return fmt.Errorf("%w: %v", ErrInUse, err)
+	}
+	privDir, _ := s.dirFor(userID, "")
+	fence, err := readIntent(privDir)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInUse, err)
+	}
+	if fence.org == orgID && fence.ino != 0 {
+		if private, err := imageInfo(filepath.Join(privDir, "home.img")); err != nil || private != nil {
+			return fmt.Errorf("%w: private image present or unverifiable during absorb into %s (err=%v)", ErrInUse, orgID, err)
+		}
+	}
+	if err := inUse(dir); err != nil {
+		return err
+	}
+	// Journal the deletion before changing the tree. A crash leaves the target
+	// blocked until delete is retried; other orgs and the private fence survive.
+	transition := fence.org == orgID && fence.phase != "deleted"
+	if transition {
+		if err := writeDurable(privDir, absorbedIntoFile, orgID+" deleting"); err != nil {
+			return err
+		}
+	}
+	if err := removeSlot(s.root, dir); err != nil {
+		return err
+	}
+	if !transition {
+		return nil
+	}
+	if err := syncDir(filepath.Dir(dir)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return writeDurable(privDir, absorbedIntoFile, orgID+" deleted")
 }
 
 // growDisk extends a sparse ext4 image and its filesystem to size bytes. The
@@ -357,6 +438,29 @@ func (s *Store) LockSlot(ctx context.Context, userID, orgID string) (unlock func
 	return func() { ou(); uu() }, nil
 }
 
+// LockAbsorbSlots locks both slot directories in parent-first order. The
+// private exclusive lock already covers the parent, so taking LockSlot for
+// the team here would deadlock trying to acquire a second (shared) parent lock.
+func (s *Store) LockAbsorbSlots(ctx context.Context, userID, orgID string) (func(), error) {
+	if orgID == "" {
+		return nil, fmt.Errorf("org_id required")
+	}
+	dir, err := s.dirFor(userID, orgID)
+	if err != nil {
+		return nil, err
+	}
+	privateUnlock, err := s.LockSlot(ctx, userID, "")
+	if err != nil {
+		return nil, err
+	}
+	teamUnlock, err := lockDir(ctx, dir, syscall.LOCK_EX)
+	if err != nil {
+		privateUnlock()
+		return nil, err
+	}
+	return func() { teamUnlock(); privateUnlock() }, nil
+}
+
 // lockDir flocks dir (created if missing), retrying until ctx is done, and
 // makes sure the lock is on the directory the path names now.
 func lockDir(ctx context.Context, dir string, how int) (unlock func(), err error) {
@@ -406,6 +510,17 @@ func sameDir(f *os.File, dir string) (bool, error) {
 		return false, err
 	}
 	return os.SameFile(a, b), nil
+}
+
+func checkHomeMaint(dir string) error {
+	m := filepath.Join(dir, ".home-maint")
+	if _, err := os.Lstat(m); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			err = fmt.Errorf("%s exists: verify the disk and clear the interrupted maintenance marker", m)
+		}
+		return fmt.Errorf("%w: %v", ErrInUse, err)
+	}
+	return nil
 }
 
 // maint runs fn, which modifies the image in dir in place, behind a durable
@@ -464,18 +579,33 @@ func syncDir(dir string) error {
 
 // ShrinkDiskFor tries to bring an existing image down to sizeMiB.
 func (s *Store) ShrinkDiskFor(userID, orgID string, sizeMiB uint64) error {
-	if s.DiskMiBFor(userID, orgID) <= sizeMiB {
-		return nil
-	}
 	dir, err := s.dirFor(userID, orgID)
 	if err != nil {
 		return err
 	}
-	return maint(dir, func() error { return shrinkDisk(filepath.Join(dir, "home.img"), int64(sizeMiB)*1024*1024) })
+	floor, err := readFloor(dir)
+	if err != nil {
+		return err // unknown floor: never shrink
+	}
+	sizeMiB = max(sizeMiB, floor)
+	path := filepath.Join(dir, "home.img")
+	st, err := imageInfo(path)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInUse, err)
+	}
+	if st == nil || imageMiB(st) <= sizeMiB {
+		return nil
+	}
+	if err := checkDetached(path); err != nil {
+		return err
+	}
+	return maint(dir, func() error { return shrinkDisk(path, int64(sizeMiB)*1024*1024) })
 }
 
 // ShrinkDisk tries to bring the user's private home image down to sizeMiB.
-func (s *Store) ShrinkDisk(userID string, sizeMiB uint64) error { return s.ShrinkDiskFor(userID, "", sizeMiB) }
+func (s *Store) ShrinkDisk(userID string, sizeMiB uint64) error {
+	return s.ShrinkDiskFor(userID, "", sizeMiB)
+}
 
 // EnsureDisk returns the path to the user's private home.img.
 func (s *Store) EnsureDisk(userID string, sizeMiB uint64) (string, error) {
@@ -497,17 +627,17 @@ func (s *Store) EnsureDiskFor(userID, orgID string, sizeMiB uint64) (string, err
 		return "", err
 	}
 	path := filepath.Join(dir, "home.img")
-	if _, err := os.Stat(filepath.Join(dir, ".home-maint")); !errors.Is(err, os.ErrNotExist) {
-		if err == nil {
-			err = fmt.Errorf("%s/.home-maint exists: an earlier resize/create of this home disk was interrupted; check the image, then remove the marker", dir)
-		}
+	if err := checkHomeMaint(dir); err != nil {
 		return "", err
 	}
-	st, err := os.Stat(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", err // never (re)create over an image we could not stat
+	st, err := imageInfo(path)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInUse, err)
 	}
-	if err == nil {
+	if st != nil {
+		if err := checkDetached(path); err != nil {
+			return "", err
+		}
 		want := int64(sizeMiB) * 1024 * 1024
 		if st.Size() < want {
 			if err := maint(dir, func() error { return growDisk(path, want) }); err != nil {

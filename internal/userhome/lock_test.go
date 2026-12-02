@@ -370,7 +370,15 @@ func TestFailedOpenSomethingThereKeepsMarker(t *testing.T) {
 	s := New(root)
 	dir := filepath.Join(root, "u1")
 	os.MkdirAll(dir, 0o755)
-	os.Symlink("nowhere", filepath.Join(dir, "home.img")) // Stat: absent; exclusive open: EEXIST
+	old := openNew
+	t.Cleanup(func() { openNew = old })
+	openNew = func(path string, flags int, mode os.FileMode) (*os.File, error) {
+		// Simulate an entry appearing after the check but before exclusive open.
+		if err := os.Symlink("nowhere", path); err != nil {
+			return nil, err
+		}
+		return old(path, flags, mode)
+	}
 	if _, err := s.EnsureDiskFor("u1", "", 1); err == nil {
 		t.Fatal("open failure swallowed")
 	}

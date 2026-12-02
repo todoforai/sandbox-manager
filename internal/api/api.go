@@ -8,6 +8,7 @@ import (
 
 	"github.com/todoforai/sandbox-manager/internal/service"
 	"github.com/todoforai/sandbox-manager/internal/store"
+	"github.com/todoforai/sandbox-manager/internal/userhome"
 	"github.com/todoforai/sandbox-manager/internal/vm"
 )
 
@@ -43,6 +44,8 @@ func NewServer(st *store.Store, svc *service.Service) http.Handler {
 	mux.HandleFunc("DELETE /admin/api/users/{userId}/data", s.admin(s.deleteUserData))
 	mux.HandleFunc("DELETE /admin/api/users/{userId}/orgs/{orgId}/data", s.admin(s.deleteOrgData))
 	mux.HandleFunc("GET /admin/api/stats", s.admin(s.stats))
+	// Moves the private disk into the team slot; stops running VMs of both slots.
+	mux.HandleFunc("POST /admin/api/users/{userId}/orgs/{orgId}/absorb-private", s.admin(s.absorbPrivate))
 	return mux
 }
 
@@ -91,6 +94,9 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, id store.Identit
 		OrgID    string `json:"org_id"`
 		Template string `json:"template"`
 		Size     string `json:"size"`
+		// AbsorbPrivate requires any Personal disk move to have completed before
+		// create. With no Personal disk it may record a diskless fence.
+		AbsorbPrivate bool `json:"absorb_private"`
 		vm.Resources
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -105,9 +111,13 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, id store.Identit
 	}
 	// Size and resources are paid for through the backend; only it picks them.
 	if !id.IsAdmin() {
+		if req.AbsorbPrivate {
+			httpErr(w, http.StatusForbidden, "absorb_private requires admin")
+			return
+		}
 		req.Size, req.OrgID, req.Resources = "", "", vm.Resources{}
 	}
-	sb, err := s.svc.Create(r.Context(), id, req.Template, req.Size, req.OrgID, req.Resources)
+	sb, err := s.svc.Create(r.Context(), id, req.Template, req.Size, req.OrgID, req.Resources, req.AbsorbPrivate)
 	if err != nil {
 		writeServiceErr(w, err)
 		return
@@ -160,6 +170,15 @@ func (s *Server) deleteOrgData(w http.ResponseWriter, r *http.Request, id store.
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) absorbPrivate(w http.ResponseWriter, r *http.Request, id store.Identity) {
+	res, err := s.svc.AbsorbPrivate(r.Context(), id, r.PathValue("userId"), r.PathValue("orgId"))
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) exec(w http.ResponseWriter, r *http.Request, id store.Identity) {
@@ -241,9 +260,9 @@ func writeServiceErr(w http.ResponseWriter, err error) {
 		httpErr(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, service.ErrForbidden):
 		httpErr(w, http.StatusForbidden, err.Error())
-	case errors.Is(err, service.ErrQuota), errors.Is(err, service.ErrAnonymous):
+	case errors.Is(err, service.ErrQuota), errors.Is(err, service.ErrAnonymous), errors.Is(err, service.ErrConflict):
 		httpErr(w, http.StatusConflict, err.Error())
-	case errors.Is(err, service.ErrDiskFull), errors.Is(err, service.ErrSSH):
+	case errors.Is(err, service.ErrDiskFull), errors.Is(err, service.ErrSSH), errors.Is(err, userhome.ErrCompatFloor):
 		httpErr(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, service.ErrCapacity):
 		w.Header().Set("Retry-After", "60")
