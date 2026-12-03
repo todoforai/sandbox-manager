@@ -300,10 +300,6 @@ UNIT
         echo "✅ :$PORT served by pid $LPID of $REL_REAL"
         systemctl enable --now home-backup.timer && HB_TIMER=on && echo "✅ home-backup.timer enabled" || { systemctl disable --now home-backup.timer; echo "❌ could not enable home-backup.timer (left disabled)"; exit 1; }
 
-        # Non-failing template gate: healthy but empty registry → every create 400s.
-        TPL=$(curl -sf "http://127.0.0.1:$PORT/templates" || echo '[]')
-        [ "$TPL" = "[]" ] && echo "⚠️  templates registry empty" || echo "✅ templates: $TPL"
-
         # Rebuild the guest rootfs from the pinned bridge.tag + current catalog
         # and import it into containerd. Without this, bumping assets/bridge.tag
         # (or adding preinstallCloud tools) never reaches VMs — they keep the
