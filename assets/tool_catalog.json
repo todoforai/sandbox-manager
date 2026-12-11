@@ -206,6 +206,7 @@
     "versionCmd": "elevenlabs-api --version 2>/dev/null | sed -n 1p",
     "statusCmd": "test -f ~/.config/todoforai/elevenlabs.json -o -n \"$ELEVENLABS_API_KEY\" && echo authenticated",
     "loginCmd": "elevenlabs-api auth <api_key>",
+    "credentialHint": "Open https://elevenlabs.io/app/developers/api-keys, create an API key and paste it here.",
     "credentialPaths": [
       "~/.config/todoforai/elevenlabs.json"
     ],
@@ -236,7 +237,7 @@
     "credentialPaths": [
       "~/.config/todoforai/credentials.json"
     ],
-    "description": "AI image generation & editing via TODOFORAI backend. Default nano-banana ($0.02, Nano Banana 2.1 at 1K); nano-banana-pro for complex scenes; gpt-image-2 / gpt-image-2.6 for text-heavy images, infographics, and animated GIFs. `tfa-imagegen --help` lists models and prices."
+    "description": "AI image generation & editing via TODOFORAI backend. Default nano-banana ($0.02); `tfa-imagegen --help` lists the models available to you right now with prices (e.g. fast FLUX, gpt-image for text-heavy images and GIFs)."
   },
   "tfa-videogen": {
     "category": "creative",
@@ -249,7 +250,7 @@
     "credentialPaths": [
       "~/.config/todoforai/credentials.json"
     ],
-    "description": "AI video generation via TODOFORAI backend (Google Flow: Veo 3.1 Lite, Omni 1.2 Flash), billed to TODOforAI credit, failures refunded. `tfa-videogen generate \"<prompt>\" -o out.mp4` waits (usually under 2 min) and saves the mp4. Default veo-lite ($0.40/video, 8 s 720p); omni = $0.12/s 720p or $0.04/s 360p, 3-15 s (seconds past 10 cost double). Always with sound, 16:9 or 9:16 only. `-f img` = start frame (image-to-video); no end frame or reference images. `--no-wait` prints a task id, `tfa-videogen get <id> -o out.mp4` fetches it. `--help` for all flags."
+    "description": "AI video via TODOforAI credit (sound included, failures refunded). `tfa-videogen generate \"<prompt>\" -o out.mp4` waits & saves mp4; `--no-wait` + `get <id>`; `-f img` start frame; `--help` for live models & prices."
   },
   "tfa-music": {
     "category": "creative",
@@ -1178,6 +1179,17 @@
     "platformAuth": true,
     "description": "Sub-agent summary so raw text never enters your context: `cat big.log | tfa-summary \"what failed?\"`, or `-f <file>` (repeatable).",
     "versionCmd": "tfa-summary --version 2>/dev/null | sed -n 1p",
+    "internal": true
+  },
+  "tfa-classify": {
+    "category": "todoforai",
+    "pkg": "tfa-classify",
+    "installer": "system",
+    "label": "Classify",
+    "summary": "Sort a text into one of a few choices: how urgent, task or info, or your own.",
+    "platformAuth": true,
+    "description": "Sort a text into one of a few choices with a fast decision model (no chat, ~0.1 s): `echo \"<text>\" | tfa-classify --priority` (high|medium|low), `--kind` (task|info), or your own: `tfa-classify \"<question>\" name=\"what it means\" …`. Prints the choice; `unsure` + exit 3 when not sure enough.",
+    "versionCmd": "tfa-classify --version 2>/dev/null | sed -n 1p",
     "internal": true
   },
   "tfa-webfetch": {
