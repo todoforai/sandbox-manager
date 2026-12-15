@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -655,11 +656,18 @@ func (m *Manager) Delete(ctx context.Context, id string) error {
 			// Kill is async: set up the exit channel first, SIGKILL, then wait
 			// for the task to actually exit before deleting it — otherwise
 			// Delete races the still-"running" task ("failed precondition").
-			exitC, _ := task.Wait(ctx)
-			task.Kill(ctx, syscall.SIGKILL)
-			select {
-			case <-exitC:
-			case <-time.After(15 * time.Second):
+			// Bounded: a hung shim answers neither Kill nor Wait, and would
+			// otherwise eat the caller's whole deadline on every retry.
+			killCtx, cancel := context.WithTimeout(ctx, taskKillTimeout)
+			exitC, werr := task.Wait(killCtx)
+			task.Kill(killCtx, syscall.SIGKILL)
+			exited := werr == nil && (<-exitC).Error() == nil
+			cancel()
+			if !exited {
+				// No exit through the shim: it is hung or gone. Kill it so
+				// containerd can reap the task; a live shim is never needed
+				// for a sandbox we are deleting.
+				killShim(id)
 			}
 			task.Delete(ctx, containerd.WithProcessKill)
 		}
@@ -677,17 +685,31 @@ func (m *Manager) Delete(ctx context.Context, id string) error {
 	return err
 }
 
-// killFirecracker SIGKILLs the Firecracker VMM launched with `--id <id>`,
-// found by scanning /proc (robust: no pattern self-match like pkill -f, which
-// matches its own argv). No-op if it's already gone.
-func killFirecracker(id string) {
+// taskKillTimeout bounds SIGKILL + exit wait for one task in Delete.
+const taskKillTimeout = 15 * time.Second
+
+// killFirecracker SIGKILLs the Firecracker VMM launched with `--id <id>`.
+func killFirecracker(id string) { killProcs("firecracker", "--id", id) }
+
+// killShim SIGKILLs the Kata shim launched with `-id <id>`. A shim whose guest
+// agent died can hang forever: it then answers no containerd call, so the task
+// can never be deleted through it. (comm is the kernel's 15-char truncation of
+// containerd-shim-kata-v2.)
+func killShim(id string) { killProcs("containerd-shim", "-id", id) }
+
+// killProcs SIGKILLs every process named comm whose argv has `flag id`, found
+// by scanning /proc (robust: no pattern self-match like pkill -f, which
+// matches its own argv). No-op if none is left.
+func killProcs(comm, flag, id string) {
 	procs, _ := filepath.Glob("/proc/[0-9]*")
 	for _, p := range procs {
-		if comm, _ := os.ReadFile(p + "/comm"); strings.TrimSpace(string(comm)) != "firecracker" {
+		if c, _ := os.ReadFile(p + "/comm"); strings.TrimSpace(string(c)) != comm {
 			continue
 		}
 		cmdline, _ := os.ReadFile(p + "/cmdline")
-		if !strings.Contains(strings.ReplaceAll(string(cmdline), "\x00", " "), "--id "+id) {
+		argv := strings.Split(string(cmdline), "\x00")
+		i := slices.Index(argv, flag)
+		if i < 0 || i+1 >= len(argv) || argv[i+1] != id {
 			continue
 		}
 		if pid, err := strconv.Atoi(filepath.Base(p)); err == nil {
