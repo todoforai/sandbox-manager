@@ -27,6 +27,7 @@ X11Forwarding no
 PermitTunnel no
 GatewayPorts no
 PermitUserEnvironment no
+AcceptEnv TODOFORAI_TODO_ID TODOFORAI_PROJECT_ID
 PermitUserRC no
 # The relay counts a connection as a session after 30s; unauthenticated
 # connections must be gone by then.

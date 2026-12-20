@@ -31,6 +31,9 @@ echo "127.0.0.1 $k1" > /tmp/kh
 S="ssh -F /dev/null -o BatchMode=yes -o UserKnownHostsFile=/tmp/kh -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes"
 mkdir -p /root/.todoforai/mnt/todoforai && echo att > /root/.todoforai/mnt/todoforai/a.txt
 [ "$($S -i /tmp/pc root@127.0.0.1 'id -un; pwd; cat .todoforai/mnt/todoforai/a.txt; echo "$PATH"' | head -3)" = "$(printf 'root\n/root\natt')" ] || fail "login as root with cloud files"
+ids=$(TODOFORAI_TODO_ID=task TODOFORAI_PROJECT_ID=project TODOFORAI_API_TOKEN=sentinel \
+    $S -i /tmp/pc -o 'SendEnv TODOFORAI_TODO_ID TODOFORAI_PROJECT_ID TODOFORAI_API_TOKEN' root@127.0.0.1 'echo "$TODOFORAI_TODO_ID:$TODOFORAI_PROJECT_ID:${TODOFORAI_API_TOKEN-unset}"')
+[ "$ids" = task:project:unset ] || fail "only task and project IDs forwarded"
 $S -i /tmp/pc root@127.0.0.1 'echo "$PATH"' | grep -q '^/root/.todoforai/tools/node_modules/.bin:' || fail "agent tool PATH"
 $S -i /tmp/other root@127.0.0.1 true 2>/dev/null && fail "unknown key accepted"
 $S -i /tmp/rsa root@127.0.0.1 true 2>/dev/null && fail "rsa accepted"
