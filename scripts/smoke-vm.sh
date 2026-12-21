@@ -147,7 +147,6 @@ phase_auth() {
   check tfa-memory.whoami   'tfa-memory whoami' 'authenticated as'
   check tfa-vault.whoami    'tfa-vault whoami'  'device session'
   check tfa-settings.get    'tfa-settings get theme'
-  check todoregistry.cats   'todoregistry-cli categories' '.'
   check tfa-wait.help       'tfa-wait --help'
   echo "== $PHASE: third-party statusCmd reports login state (rc 0 = logged in)"
   while IFS=$'\t' read -r tool scmd; do
@@ -189,8 +188,6 @@ phase_roundtrip() {
   check vault.patch    "tfa-vault patch $k w=2"
   check vault.list     "tfa-vault list" 'smoke/'
   check vault.rm       "tfa-vault rm $k"
-  check registry.search 'todoregistry-cli search seo' '.'
-  check registry.get   'todoregistry-cli get "$(todoregistry-cli search seo --json 2>/dev/null | jq -r ".[0].id" || todoregistry-cli search seo | awk "NR==1{print \$1}")"' '.'
   check cli.agents     'tfa-cli --list-agents' '.'
   check cli.create     "tfa-cli 'Reply with exactly: SMOKE-OK' --no-watch --no-tips 2>&1 | tee /tmp/smoke-cli.out | grep -o 'created [0-9a-f-]*'" 'created'
   check cli.inspect    'id=$(grep -o "created [0-9a-f-]*" /tmp/smoke-cli.out | cut -d" " -f2); for i in $(seq 1 15); do tfa-cli --inspect "$id" 2>/dev/null | grep -A1 ASSISTANT | grep -q "SMOKE-OK" && break; sleep 3; done; tfa-cli --inspect "$id" 2>&1 | grep -A1 ASSISTANT' 'SMOKE-OK'
@@ -276,7 +273,7 @@ for line in open(sys.argv[1]):
     res[id_] = (st, summ)
 cat = json.load(open(sys.argv[2]))
 tools = [k for k, v in cat.items() if v.get('preinstallCloud')]
-alias = {'todoregistry': 'todoregistry-cli', 'memory': 'tfa-memory', 'vault': 'tfa-vault', 'registry': 'todoregistry-cli',
+alias = {'memory': 'tfa-memory', 'vault': 'tfa-vault',
          'cli': 'tfa-cli', 'wait': 'tfa-wait', 'browser.mgr': 'browser-manager-cli', 'browser.agent': 'agent-browser',
          'python.libs': 'python3', 'ripgrep': 'ripgrep'}
 def tool_of(id_):
