@@ -386,17 +386,24 @@ func (s *Service) Delete(ctx context.Context, id store.Identity, sandboxID strin
 	return s.finishTeardown(ctx, sb)
 }
 
-// finishTeardown keeps quota held until the VM is definitively gone. Give the
-// final Redis transaction a fresh deadline: VM cleanup can consume the caller's
-// entire deadline, which previously stranded an error record and its slot.
+// teardownTimeout bounds stopping one VM (task kill, shim reap, CNI, home detach).
+const teardownTimeout = time.Minute
+
+// finishTeardown keeps quota held until the VM is definitively gone. Once begun
+// it runs to the end on its own deadlines: a caller that hangs up midway would
+// otherwise strand a half-deleted VM and its slot for the whole reconcile grace.
 func (s *Service) finishTeardown(ctx context.Context, sb *store.Sandbox) error {
-	if err := s.vm.Delete(ctx, sb.ID); err != nil && s.vm.IsLive(ctx, sb.ID) != vm.LiveNo {
+	ctx = context.WithoutCancel(ctx)
+	vmCtx, cancelVM := context.WithTimeout(ctx, teardownTimeout)
+	defer cancelVM()
+	if err := s.vm.Delete(vmCtx, sb.ID); err != nil && s.vm.IsLive(vmCtx, sb.ID) != vm.LiveNo {
 		return err
 	}
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
+	// Fresh deadline: VM cleanup may have consumed all of its own.
+	storeCtx, cancelStore := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelStore()
 	// The Device row and persistent home image survive stop/recovery.
-	return s.store.Delete(cleanupCtx, sb.ID)
+	return s.store.Delete(storeCtx, sb.ID)
 }
 
 // staleDead reports whether an active sandbox record's VM is actually gone and

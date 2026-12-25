@@ -88,12 +88,14 @@ type recoveryVM struct {
 
 func (m *recoveryVM) IsLive(context.Context, string) vm.Liveness { return m.live }
 func (m *recoveryVM) GuestLogTail(string, int) string            { return "" }
-func (m *recoveryVM) Delete(_ context.Context, id string) error {
+func (m *recoveryVM) Delete(ctx context.Context, id string) error {
 	m.deleted = append(m.deleted, id)
 	if m.deleteFn != nil {
-		return m.deleteFn()
+		if err := m.deleteFn(); err != nil {
+			return err
+		}
 	}
-	return nil
+	return ctx.Err() // containerd calls abort with their context
 }
 
 func recoveryService(t *testing.T) (*Service, *miniredis.Miniredis, *recoveryVM) {
@@ -124,6 +126,7 @@ func TestTeardownSurvivesExpiredCallerContext(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
 		t.Run(fmt.Sprint(explicit), func(t *testing.T) {
 			s, _, mgr := recoveryService(t)
+			mgr.live = vm.LiveUnknown // an aborted VM delete must not free the slot
 			sb := reserveRecoverySandbox(t, s, store.StateRunning, 0)
 			ctx, cancel := context.WithCancel(context.Background())
 			mgr.deleteFn = func() error { cancel(); return nil }
